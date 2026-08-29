@@ -48,7 +48,7 @@ BUILDX  = $(DOCKER) buildx build --builder $(BUILDER) --platform linux/arm64 \
             --progress plain
 
 .PHONY: help builder kernel config rootfs bfb bf2-tool verify report \
-        bootstrap check smoke kernel-tag kernel-image kernel-publish \
+        bootstrap check smoke release kernel-tag kernel-image kernel-publish \
         rootfs-tag rootfs-publish test clean clean-cache distclean require-password
 
 help:
@@ -252,6 +252,12 @@ rootfs-publish: builder
 # bf2-tool release that regresses `pack` is caught by this repository's CI.
 bf2-tool:
 	@scripts/fetch-bf2-tool.sh
+
+# --- releasing -------------------------------------------------------------
+# The tag is the version -- nothing here records one -- so a release is a tag
+# push. This checks the things a bare `git tag && git push` does not.
+release:
+	@scripts/release.sh $(VERSION)
 
 # --- hardware-free checks --------------------------------------------------
 # Everything CI runs against a built image; none of it needs a DPU. `verify`
