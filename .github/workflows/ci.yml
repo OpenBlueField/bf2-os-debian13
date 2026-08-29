@@ -266,23 +266,81 @@ jobs:
 
   release:
     name: Release
-    needs: [image]
+    # config too, for its resolved lowercase registry -- referencing
+    # needs.config.* without depending on config yields an empty string.
+    needs: [config, image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: write
+      packages: read
+    env:
+      REGISTRY: ${{ needs.config.outputs.registry }}
+      # Deliberately weak, and deliberately WRITTEN DOWN. A published image has
+      # a shared credential whatever it is; the failure worth avoiding is a
+      # shared credential nobody was told about. The first attempt at this
+      # project shipped exactly this password silently, and that is what made it
+      # a problem. See .github/release-warning.md, which states it in its first
+      # line.
+      RELEASE_PASSWORD: debian
+      IMAGE_NAME: bf2-debian13
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: bfb-${{ github.sha }}
-          path: dist
+
+      # The release does NOT reuse the image job's artefact. That one is built
+      # with ROOT_PASSWORD=ci-build-do-not-flash and named bf2-debian13-ci
+      # precisely so it is obviously not for anybody -- publishing it would ship
+      # a file whose own name says not to flash it, with an undocumented
+      # password. So a release builds its own.
+      #
+      # It is not expensive any more: the kernel and the rootfs base are pulled,
+      # so this is the same few minutes the image job spends.
+      - name: Reclaim runner disk
+        run: ./scripts/free-disk.sh
+
+      - name: Log in to the registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+
+      - name: Register arm64 binfmt
+        run: ./scripts/bootstrap-qemu.sh
+
+      - name: Build the release image
+        env:
+          ROOT_PASSWORD: ${{ env.RELEASE_PASSWORD }}
+        run: make bfb rootfs
+
+      - name: Verify
+        env:
+          ROOT_PASSWORD: ${{ env.RELEASE_PASSWORD }}
+        run: make verify test
+
+      - name: Boot it under QEMU
+        run: make smoke
+
+      # The password in the image must be the one the notes claim. Checking it
+      # here means the release cannot ship a file whose documented credential
+      # does not work.
+      - name: The shipped password is the documented one
+        run: |
+          tar -xOf out/rootfs/rootfs.tar.xz ./etc/shadow > /tmp/shadow
+          hash=$(grep '^root:' /tmp/shadow | cut -d: -f2)
+          # f1-4, not f1-3: a yescrypt setting is $y$<params>$<salt>, so
+          # stopping at f3 drops the salt and never matches.
+          salt=$(printf '%s' "$hash" | cut -d'$' -f1-4)
+          got=$(perl -e 'print crypt($ARGV[0], $ARGV[1])' "$RELEASE_PASSWORD" "$salt")
+          [ "$got" = "$hash" ] || {
+            echo "::error::the image's root password is not '${RELEASE_PASSWORD}',"
+            echo "::error::which the release notes tell people it is"
+            exit 1
+          }
+          echo "verified: root logs in with '${RELEASE_PASSWORD}', as documented"
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir -p dist && cp out/*.bfb dist/
           cd dist && sha256sum ./*.bfb > SHA256SUMS && cat SHA256SUMS
           # Idempotent: a re-pushed tag refreshes the assets rather than failing.
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then

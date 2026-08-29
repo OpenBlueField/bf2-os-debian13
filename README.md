@@ -8,11 +8,13 @@ does what upstream does not support: a current Debian, a kernel configured for
 this card rather than a generic arm64 `defconfig`, and a read-only root that
 survives being power-cycled with its host.
 
-> **⚠️ Published images have a known root password.** Every card flashed from a
-> release `.bfb` shares it, and `PermitRootLogin yes` is set. Anyone holding the
-> file has root on any DPU installed from it. This is a lab image, not a
-> hardened one — change the password on first boot, or build your own (there is
-> deliberately no default password in the build itself).
+> **⚠️ Released images have the root password `debian`.** It is written here
+> rather than left to be discovered: every card flashed from a release `.bfb`
+> shares it, and `PermitRootLogin yes` is set, so anyone holding the file has
+> root on any DPU installed from it. A lab image, not a hardened one — change it
+> on first boot, or build your own. **The build itself has no default password**
+> and refuses to run without one; only the published image has a known one, and
+> only so that it can be logged into at all.
 
 ## Quick start
 
