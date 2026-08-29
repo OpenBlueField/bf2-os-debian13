@@ -1,0 +1,264 @@
+# Build and verify the BlueField-2 Debian 13 image.
+#
+# The expensive part is the kernel: about ten minutes of cross-compilation. It
+# is not rebuilt per push. scripts/kernel-tag.sh hashes every input that can
+# change the kernel binary, and if an image with that tag is already published
+# the build pulls it instead -- the same logic a contributor gets locally, so
+# "works on my machine" and "works in CI" cannot drift.
+#
+# Only first-party actions/* plus the runner's preinstalled docker, buildx and
+# gh, matching the convention the bf2-tool repository set. Action majors are
+# chosen for the Node 24 runtime; do not assume "the next major" is enough when
+# bumping, as upload-artifact v5 and download-artifact v6 still declare node20.
+
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Catches breakage with no commit behind it: Debian rolling the pinned
+    # kernel point release out of trixie/main, a bf2-tool release that regresses
+    # `pack`, linux.mellanox.com rotting, a rebuilt debian:13.
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel on main or a tag: that could kill a publish part-way.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Repository hygiene and shell linting
+        run: ./scripts/lint.sh
+
+  config:
+    name: kernel config
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      kernel_tag: ${{ steps.resolve.outputs.kernel_tag }}
+      kernel_hit: ${{ steps.resolve.outputs.kernel_hit }}
+      rootfs_tag: ${{ steps.resolve.outputs.rootfs_tag }}
+      rootfs_hit: ${{ steps.resolve.outputs.rootfs_hit }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Resolves the fragments, runs both required-symbol gates and the disable
+      # audit, and stops before compiling. Seconds, not minutes -- which is what
+      # makes this a viable gate on every pull request, forks included.
+      - name: Resolve the kernel config and run both gates
+        run: make config
+
+      - name: Work out whether a prebuilt kernel exists
+        id: resolve
+        run: |
+          tag="$(./scripts/kernel-tag.sh)"
+          echo "kernel_tag=${tag}" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "${REGISTRY}/bf2-kernel:${tag}" >/dev/null 2>&1; then
+            echo "kernel_hit=true" >> "$GITHUB_OUTPUT"
+            echo "prebuilt kernel ${tag} is published" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "kernel_hit=false" >> "$GITHUB_OUTPUT"
+            echo "no prebuilt kernel for ${tag} -- it will be built" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          rtag="$(./scripts/rootfs-tag.sh)"
+          echo "rootfs_tag=${rtag}" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "${REGISTRY}/bf2-rootfs-base:${rtag}" >/dev/null 2>&1; then
+            echo "rootfs_hit=true" >> "$GITHUB_OUTPUT"
+            echo "prebuilt rootfs base ${rtag} is published" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "rootfs_hit=false" >> "$GITHUB_OUTPUT"
+            echo "no prebuilt rootfs base for ${rtag} -- it will be bootstrapped" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kernel-config
+          path: out/config/
+          retention-days: 14
+
+  kernel:
+    name: kernel
+    needs: [config]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # This job ALWAYS runs and skips internally, rather than being skipped by
+      # an `if:` on the job. A skipped job makes everything that `needs:` it skip
+      # too, which is the classic Actions footgun. Forty seconds of runner
+      # startup buys immunity from it.
+      - name: Prebuilt kernel already published
+        if: needs.config.outputs.kernel_hit == 'true'
+        run: echo "hit ${{ needs.config.outputs.kernel_tag }} -- nothing to do" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7
+        if: needs.config.outputs.kernel_hit != 'true'
+
+      - name: Reclaim runner disk
+        if: needs.config.outputs.kernel_hit != 'true'
+        run: ./scripts/free-disk.sh
+
+      - name: Build the kernel
+        if: needs.config.outputs.kernel_hit != 'true'
+        run: make kernel
+
+      # Publishing needs a token, which fork pull requests do not get. They
+      # hand the 31 MB kernel to the image job as a plain artefact instead, and
+      # the image job feeds it back in with the same --build-context mechanism,
+      # pointed at a directory rather than a registry.
+      - name: Publish the kernel
+        if: needs.config.outputs.kernel_hit != 'true' && github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          make kernel-publish KERNEL_TAG='${{ needs.config.outputs.kernel_tag }}'
+
+      - uses: actions/upload-artifact@v7
+        if: needs.config.outputs.kernel_hit != 'true' && github.event_name == 'pull_request'
+        with:
+          name: kernel-tree
+          path: out/kernel/
+          retention-days: 7
+
+  rootfs-base:
+    name: rootfs base
+    needs: [config]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Always runs, skips internally -- see the kernel job.
+      - name: Prebuilt rootfs base already published
+        if: needs.config.outputs.rootfs_hit == 'true'
+        run: echo "hit ${{ needs.config.outputs.rootfs_tag }} -- nothing to do" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7
+        if: needs.config.outputs.rootfs_hit != 'true'
+
+      - name: Reclaim runner disk
+        if: needs.config.outputs.rootfs_hit != 'true'
+        run: ./scripts/free-disk.sh
+
+      - name: Register arm64 binfmt
+        if: needs.config.outputs.rootfs_hit != 'true'
+        run: ./scripts/bootstrap-qemu.sh
+
+      # A fork pull request cannot publish, and 900 MB is far too much to shuttle
+      # through job artefacts the way the 31 MB kernel is. It simply bootstraps
+      # inline in the image job instead -- slower, on a rare pull request.
+      - name: Bootstrap and publish the rootfs base
+        if: needs.config.outputs.rootfs_hit != 'true' && github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          make rootfs-publish ROOTFS_TAG='${{ needs.config.outputs.rootfs_tag }}'
+
+  image:
+    name: image
+    needs: [lint, config, kernel, rootfs-base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Reclaim runner disk
+        run: ./scripts/free-disk.sh
+
+      # The emulated rootfs stages need this, and the registration must carry
+      # the F flag or the chroot'd apt-get inside them fails in a way that reads
+      # like a network error. scripts/bootstrap-qemu.sh asserts it.
+      - name: Register arm64 binfmt
+        run: ./scripts/bootstrap-qemu.sh
+
+      - uses: actions/download-artifact@v8
+        if: needs.config.outputs.kernel_hit != 'true' && github.event_name == 'pull_request'
+        with:
+          name: kernel-tree
+          path: prebuilt/kernel
+
+      # One buildx invocation, one set of artefacts. The password stage is
+      # forced to re-run on every build and chpasswd re-salts each time, so two
+      # invocations never produce the same image -- lint asserts there is
+      # exactly one --target artifact for that reason.
+      - name: Build the image
+        env:
+          # Not a secret: a fork pull request gets none, and CI must behave
+          # identically there. The filename says so too. CACHEBUST is a digest
+          # of this value and reaches `docker buildx history`, which is another
+          # reason it must never be a real password.
+          ROOT_PASSWORD: ci-build-do-not-flash
+          IMAGE_NAME: bf2-debian13-ci
+        run: |
+          if [ -d prebuilt/kernel ]; then export KERNEL_FROM="$PWD/prebuilt/kernel"; fi
+          # `rootfs` exports the payload tarball that check-overlay and
+          # check-payload inspect. It is nearly free after `bfb`: CACHEBUST is a
+          # digest of the password, not a timestamp, so the shared stages hit
+          # cache instead of repeating the emulated work.
+          make bfb rootfs
+
+      - name: Verify
+        run: make verify test
+
+      # Boots the kernel and installer initramfs under emulation. It cannot
+      # exercise tmfifo or mlx5 -- there is no BlueField to emulate -- but it
+      # answers what artefact inspection cannot: does this kernel boot at all,
+      # and does the installer start and then fail safe with no eMMC?
+      - name: Boot it under QEMU
+        run: make smoke
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bfb-${{ github.sha }}
+          path: |
+            out/*.bfb
+            out/*.sha256
+            out/kernel-build.txt
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
+
+  release:
+    name: release
+    needs: [image]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: bfb-${{ github.sha }}
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && sha256sum ./*.bfb > SHA256SUMS && cat SHA256SUMS
+          # Idempotent: a re-pushed tag refreshes the assets rather than failing.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" ./* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ./* \
+              --title "$GITHUB_REF_NAME" --verify-tag \
+              --notes-file ../.github/release-warning.md
+          fi

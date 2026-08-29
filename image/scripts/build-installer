@@ -1,0 +1,112 @@
+#!/bin/bash
+# Build the streamed installer initramfs from the SAME kernel the installed
+# system uses. The installer/system split is achieved by what goes into this
+# initramfs, not by compiling a second kernel.
+
+set -Eeuo pipefail
+
+ROOTFS=/work/rootfs
+PAYLOAD=/work/payload/rootfs.tar.xz
+SRC=/src
+OUT=/work/installer-initramfs
+
+trap 'rc=$?; echo "ERROR: build-installer line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+KVER=$(cat /work/kernel-release)
+[ -n "$KVER" ]     || die "kernel release is unknown"
+[ -s "$PAYLOAD" ]  || die "missing payload ${PAYLOAD}"
+
+echo "==> Preparing the installer initramfs for ${KVER}"
+
+# MODULES=list with an empty list. Every driver the installer needs -- both eMMC
+# controllers, TMFIFO, bootctl, ext4, vfat -- is built into the kernel, so the
+# initramfs needs no modules at all. This is also what keeps mlxbf_gige out of
+# the installer without a second kernel build.
+cat > "${ROOTFS}/etc/initramfs-tools/initramfs.conf" <<'EOF'
+MODULES=list
+BUSYBOX=y
+KEYMAP=n
+COMPRESS=zstd
+DEVICE=
+NFSROOT=no
+RUNSIZE=15%
+EOF
+: > "${ROOTFS}/etc/initramfs-tools/modules"
+
+install -D -m 0755 "${SRC}/initramfs-hook" \
+    "${ROOTFS}/etc/initramfs-tools/hooks/bf2-installer"
+install -D -m 0755 "${SRC}/install-rootfs" \
+    "${ROOTFS}/etc/initramfs-tools/scripts/local-premount/99-bf2-install"
+
+install -D -m 0644 "$PAYLOAD" "${ROOTFS}/payload/rootfs.tar.xz"
+
+# No /proc or /sys mount: BuildKit builds run without CAP_SYS_ADMIN.
+echo "==> Running mkinitramfs"
+chroot "$ROOTFS" mkinitramfs -o /tmp/installer-initramfs "$KVER"
+
+[ -s "${ROOTFS}/tmp/installer-initramfs" ] || die "mkinitramfs produced nothing"
+mv "${ROOTFS}/tmp/installer-initramfs" "$OUT"
+
+# The payload copy inside the rootfs was only needed while packing.
+rm -f "${ROOTFS}/payload/rootfs.tar.xz"
+rmdir "${ROOTFS}/payload" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# Validate what actually got packed
+# ---------------------------------------------------------------------------
+echo "==> Inspecting the installer initramfs"
+# Unpack with the rootfs's own arm64 unmkinitramfs, inside the chroot.
+CHECK_REL=/tmp/initramfs-check
+CHECK="${ROOTFS}${CHECK_REL}"
+rm -rf "$CHECK"; mkdir -p "$CHECK"
+cp "$OUT" "${ROOTFS}/tmp/installer-initramfs"
+chroot "$ROOTFS" sh -c "cd ${CHECK_REL} && unmkinitramfs /tmp/installer-initramfs ."
+rm -f "${ROOTFS}/tmp/installer-initramfs"
+
+# unmkinitramfs may emit an early-cpio prefix directory, so match on suffix.
+find_in_check() { find "$CHECK" -path "*$1" -print -quit; }
+
+[ -n "$(find_in_check '/scripts/local-premount/99-bf2-install')" ] || \
+    die "installer script is not in the initramfs"
+ORDER=$(find_in_check '/scripts/local-premount/ORDER')
+[ -n "$ORDER" ] && grep -Fq '99-bf2-install' "$ORDER" || \
+    die "installer script is not registered in the local-premount ORDER"
+
+[ -n "$(find_in_check '/payload/rootfs.tar.xz')" ] || \
+    die "Debian payload is not in the initramfs"
+
+# Every private tool must be present AND must not be the BusyBox applet.
+#
+# BusyBox's hook claims the normal paths first, so copy_exec silently declines
+# to overwrite them. A BusyBox applet has a narrower option set, and the failure
+# only shows up mid-install with the eMMC already erased -- this exact class of
+# bug cost one failed flash via `tar: unrecognized option '--xattrs'`.
+BUSYBOX=$(find_in_check '/bin/busybox')
+for tool in mke2fs mkfs.fat sfdisk blockdev tar xz; do
+    packed=$(find_in_check "/usr/libexec/bf2/${tool}")
+    [ -n "$packed" ] || die "private ${tool} is missing from the initramfs"
+    if [ -n "$BUSYBOX" ] && cmp -s "$packed" "$BUSYBOX"; then
+        die "packed ${tool} is the BusyBox binary, not the real one"
+    fi
+done
+
+# Behavioural check, not just identity: the packed tar must actually be GNU tar,
+# because the installer drives it with --xattrs.
+PACKED_TAR_REL=${CHECK_REL}$(find_in_check '/usr/libexec/bf2/tar' | sed "s|^${CHECK}||")
+TAR_ID=$(chroot "$ROOTFS" "$PACKED_TAR_REL" --version 2>/dev/null | head -1 || true)
+case "$TAR_ID" in
+    *"GNU tar"*) echo "    packed tar: ${TAR_ID}" ;;
+    *) die "packed tar is not GNU tar (reports: ${TAR_ID:-nothing}); --xattrs would fail" ;;
+esac
+
+# The single-kernel arrangement depends on these being absent.
+if find "$CHECK" -name 'mlxbf_gige.ko*' -print -quit | grep -q .; then
+    die "mlxbf_gige leaked into the installer initramfs"
+fi
+if find "$CHECK" -name 'mlx5_core.ko*' -print -quit | grep -q .; then
+    die "mlx5_core leaked into the installer initramfs"
+fi
+
+rm -rf "$CHECK"
+echo "==> Installer initramfs OK: $(stat -c %s "$OUT") bytes"

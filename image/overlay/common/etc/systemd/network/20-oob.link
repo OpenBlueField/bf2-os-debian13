@@ -1,0 +1,16 @@
+# Name the out-of-band 1GbE management port "oob".
+#
+# This is the RJ45 on the faceplate, driven by mlxbf_gige behind a Micrel
+# KSZ9031 PHY. Its kernel name (enamlnxbf17i0) is derived from the ACPI path and
+# is neither memorable nor guaranteed stable across kernels.
+#
+# AlternativeNamesPolicy keeps enamlnxbf17i0 working as an altname.
+# NOTE: this directive takes a SPACE-separated list. A comma-separated value
+# parses as invalid and is silently ignored apart from one log line.
+
+[Match]
+Driver=mlxbf_gige
+
+[Link]
+Name=oob
+AlternativeNamesPolicy=database onboard slot path mac

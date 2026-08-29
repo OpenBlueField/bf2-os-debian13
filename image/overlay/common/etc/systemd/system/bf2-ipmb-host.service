@@ -1,0 +1,19 @@
+[Unit]
+Description=In-band IPMI to the BlueField BMC (ipmb_host)
+Documentation=https://github.com/Mellanox/ipmb-host
+# i2c-mlxbf autoloads from the MLNXBF23 modalias, so wait for udev to have
+# settled rather than racing the bus into existence.
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bf2-ipmb-host
+# Must exceed HANDSHAKE_TIMEOUT in /etc/default/bf2-ipmb (default 180s), or
+# systemd kills the retry loop mid-way through a cold boot -- the one case the
+# retrying exists for. The default 90s would do exactly that.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,224 @@
+#!/bin/bash
+# Turn the Debian base system into the DPU's installed OS: kernel, network,
+# console, login, and its own boot-from-eMMC initramfs.
+
+set -Eeuo pipefail
+
+ROOTFS=/work/rootfs
+KERNEL_IN=/work/kernel-out
+
+trap 'rc=$?; echo "ERROR: configure-rootfs line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# The root password is deliberately NOT set here. This layer is expensive and
+# heavily cached, and BuildKit excludes secret-mount contents from the cache key
+# -- so a password change would not invalidate it and the build would silently
+# ship the previous password. See rootfs/set-root-password.
+
+# ---------------------------------------------------------------------------
+# Kernel
+# ---------------------------------------------------------------------------
+echo "==> Installing the BlueField-2 kernel into the rootfs"
+mkdir -p "${ROOTFS}/usr/lib/modules" "${ROOTFS}/usr/share"
+cp -a "${KERNEL_IN}/boot/." "${ROOTFS}/boot/"
+cp -a "${KERNEL_IN}/lib/modules/." "${ROOTFS}/usr/lib/modules/"
+if [ -d "${KERNEL_IN}/usr/share" ]; then
+    cp -a "${KERNEL_IN}/usr/share/." "${ROOTFS}/usr/share/"
+fi
+
+KVER=$(basename "$(find "${ROOTFS}/usr/lib/modules" -maxdepth 1 -mindepth 1 -type d | head -1)")
+[ -n "$KVER" ] || die "no module directory found in the rootfs"
+[ -s "${ROOTFS}/boot/vmlinuz-${KVER}" ] || die "vmlinuz-${KVER} missing from /boot"
+echo "    kernel release: ${KVER}"
+
+# The OoB driver must be present as a module here (and, later, absent from the
+# installer initramfs). This is the single-kernel arrangement working.
+find "${ROOTFS}/usr/lib/modules/${KVER}" -name 'mlxbf_gige.ko*' -print -quit | grep -q . || \
+    die "mlxbf_gige.ko is missing from the installed module tree"
+
+# ---------------------------------------------------------------------------
+# The overlay
+# ---------------------------------------------------------------------------
+# image/overlay/ mirrors the target filesystem: a file at
+# overlay/common/etc/systemd/network/10-rshim.network lands at
+# /etc/systemd/network/10-rshim.network. Adding one is a file drop rather than a
+# script edit, and reviewing one means reading it at the path it will occupy.
+#
+# What stays in this script is everything an overlay cannot express: enabling
+# units, running update-initramfs and grub-mkconfig, scrubbing build-time
+# identity, and every assertion. The overlay places files; this script acts.
+echo "==> Applying overlay: common"
+cp -a /src/overlay/common/. "${ROOTFS}/"
+
+if [ "${MLX5:-1}" = 1 ]; then
+    echo "==> Applying overlay: mlx5"
+    cp -a /src/overlay/mlx5/. "${ROOTFS}/"
+fi
+
+# Normalise modes. git records only the executable bit, and `cp -a` preserves
+# whatever the checkout produced, which depends on the contributor's umask. Pin
+# it here so the image cannot vary by who built it.
+for d in common $([ "${MLX5:-1}" = 1 ] && echo mlx5); do
+    ( cd "/src/overlay/$d" && find . -type f -print ) | while read -r rel; do
+        if [ -x "/src/overlay/$d/$rel" ]; then
+            chmod 0755 "${ROOTFS}/${rel#./}"
+        else
+            chmod 0644 "${ROOTFS}/${rel#./}"
+        fi
+    done
+done
+
+# ConnectX topology, only when the kernel actually has mlx5.
+if [ "${MLX5:-1}" = 1 ]; then
+    echo "==> MLX5=1: installing the ConnectX eSwitch topology service"
+    find "${ROOTFS}/usr/lib/modules" -name 'mlx5_core.ko*' -print -quit | grep -q . || \
+        die "MLX5=1 but mlx5_core.ko is not in the module tree"
+    chroot "$ROOTFS" systemctl enable bf2-mlx5.service >/dev/null
+else
+    # Guard against the opposite mistake: a kernel with mlx5 but nothing to
+    # configure it would leave the host PFs without an eSwitch manager.
+    if find "${ROOTFS}/usr/lib/modules" -name 'mlx5_core.ko*' -print -quit | grep -q .; then
+        die "mlx5_core.ko is present but MLX5 is not set; the topology service would be missing"
+    fi
+fi
+
+chroot "$ROOTFS" systemctl enable systemd-networkd.service >/dev/null
+chroot "$ROOTFS" systemctl enable systemd-resolved.service >/dev/null
+chroot "$ROOTFS" systemctl enable ssh.service >/dev/null
+
+# ---------------------------------------------------------------------------
+# Consoles
+# ---------------------------------------------------------------------------
+# hvc0 arrives over the RShim TMFIFO link; ttyAMA0 is the SBSA PL011 at
+# 0x01000000. A getty on hvc0 is what makes `minicom -D /dev/rshim0/console`
+# land at a login prompt.
+chroot "$ROOTFS" systemctl enable serial-getty@ttyAMA0.service >/dev/null
+chroot "$ROOTFS" systemctl enable serial-getty@hvc0.service >/dev/null
+
+# Neither console can negotiate a terminal type, so systemd hands the getty its
+# fallback -- vt220, whose terminfo entry carries no colours at all. Everything
+# ncurses-based therefore renders monochrome over `bf2-tool console` even though the
+# link is 8-bit clean and the UEFI menu is in colour. Pick a terminal for the
+# operator instead.
+CONSOLE_TERM="${CONSOLE_TERM:-xterm-256color}"
+echo "==> Consoles: TERM=${CONSOLE_TERM} on hvc0 and ttyAMA0"
+
+# The entry must exist on the DPU or ncurses falls straight back to monochrome,
+# which is the exact bug this is fixing -- so fail the build instead of shipping
+# a name nothing can resolve.
+# Debian's ncurses lays terminfo out under a single-letter directory.
+term_initial=$(printf '%s' "$CONSOLE_TERM" | cut -c1)
+term_entry=
+for d in /usr/share/terminfo /lib/terminfo /etc/terminfo; do
+    if [ -e "${ROOTFS}${d}/${term_initial}/${CONSOLE_TERM}" ]; then
+        term_entry="${d}/${term_initial}/${CONSOLE_TERM}"
+        break
+    fi
+done
+[ -n "$term_entry" ] || \
+    die "CONSOLE_TERM=${CONSOLE_TERM} has no terminfo entry in the rootfs"
+echo "    terminfo: ${term_entry}"
+
+for tty in hvc0 ttyAMA0; do
+    install -d -m 0755 "${ROOTFS}/etc/systemd/system/serial-getty@${tty}.service.d"
+    sed "s|@CONSOLE_TERM@|${CONSOLE_TERM}|" /src/console/10-term.conf \
+        > "${ROOTFS}/etc/systemd/system/serial-getty@${tty}.service.d/10-term.conf"
+    chmod 0644 "${ROOTFS}/etc/systemd/system/serial-getty@${tty}.service.d/10-term.conf"
+done
+
+# No window-size probe is installed. hvc0 has no TIOCSWINSZ back-channel, and
+# asking the terminal instead (cursor-to-far-corner + DSR, what `resize` does)
+# does not complete over this link -- systemd 257 tries exactly that at getty
+# start and still ends up at the 80x24 fallback. Measured on the card, not
+# assumed. There is no fix from this side; the workaround is to SSH in, or to
+# run `stty rows N cols M` by hand on the serial console.
+
+# No /proc or /sys mount here on purpose: BuildKit runs builds without
+# CAP_SYS_ADMIN, so mount(2) fails. initramfs-tools does not need them.
+echo "==> Building the installed-system initramfs"
+chroot "$ROOTFS" update-initramfs -c -k "$KVER"
+[ -s "${ROOTFS}/boot/initrd.img-${KVER}" ] || die "installed-system initramfs was not created"
+
+# ---------------------------------------------------------------------------
+# Per-machine identity must NOT be baked into the image
+# ---------------------------------------------------------------------------
+# The rootfs is built once and flashed to every DPU, so anything generated
+# during the build is shared by the whole fleet.
+#
+# openssh-server's postinst runs ssh-keygen -A at install time, inside the build
+# container -- the keys it produces carry the comment "root@buildkitsandbox" and
+# would be identical on every card. That makes host-key verification meaningless
+# and man-in-the-middle trivial for anyone who has the image.
+#
+# Debian already ships the fix: sshd-keygen.service is enabled by default, runs
+# `ssh-keygen -A` and is ordered Before=ssh.service. It only creates keys that
+# are missing, so simply deleting them here is enough -- no custom unit needed.
+# Read-only root support: the rw/ro toggles, and the first-boot service that
+# creates this machine's identity while /etc is briefly writable.
+# The UEFI boot option that keeps this card re-flashable. Without it a streamed
+# BFB has nothing to execute on the RShim device and the firmware falls through
+# to whatever is on eMMC -- the flash re-images nothing.
+# Load the IPMI stack at boot so `ipmitool` finds /dev/ipmi0 without a modprobe
+# dance. See the BMC-access block in image/kernel/base.config.
+# In-band IPMI to the on-card BMC. The module itself comes from deps/ (built by
+# image/scripts/build-deps into lib/modules/<rel>/extra/); this is the runtime
+# half, which cannot be a modules-load.d line because the driver needs an I2C
+# client instantiated at a fixed address.
+echo "==> Installing in-band IPMI (ipmb_host) support"
+chroot "$ROOTFS" systemctl enable bf2-ipmb-host.service >/dev/null
+
+# deps/README.md rule 4, enforced on this side too: the unit is useless without
+# the module, and a missing module here means build-deps silently did nothing.
+if ! find "${ROOTFS}/usr/lib/modules" -name 'ipmb-host.ko*' -print -quit | grep -q .; then
+    die "ipmb-host.ko is missing from the rootfs; build-deps did not run"
+fi
+
+# boot-args-v0 is the one file deliberately NOT in the overlay: pack-bfb also
+# packs it into the .bfb, and image/tests/check-boot-args asserts both copies
+# come from this single source. Duplicating it into the overlay would create
+# exactly the drift that test exists to prevent.
+install -D -m 0644 /src/rshim/boot-args-v0 "${ROOTFS}/usr/lib/bf2/rshim-boot-args"
+
+chroot "$ROOTFS" systemctl enable bf2-firstboot.service >/dev/null
+
+# The journald drop-in is in the overlay. Removing the on-disk journal
+# directory is an action, so it stays here.
+rm -rf "${ROOTFS}/var/log/journal"
+
+echo "==> Removing build-time machine identity"
+rm -f "${ROOTFS}"/etc/ssh/ssh_host_*
+chroot "$ROOTFS" systemctl is-enabled sshd-keygen.service >/dev/null 2>&1 || \
+    chroot "$ROOTFS" systemctl enable sshd-keygen.service >/dev/null
+
+# systemd regenerates /etc/machine-id on first boot when the file exists but is
+# empty. A cloned machine-id collides in the journal and, worse, in DHCP: the
+# default DUID is derived from it, so a fleet would fight over leases.
+: > "${ROOTFS}/etc/machine-id"
+if [ -f "${ROOTFS}/var/lib/dbus/machine-id" ]; then
+    rm -f "${ROOTFS}/var/lib/dbus/machine-id"
+fi
+
+# A shared random seed would mean every card starts with identical entropy.
+rm -f "${ROOTFS}/var/lib/systemd/random-seed"
+
+# Fail the build rather than ship cloned identity.
+if find "${ROOTFS}/etc/ssh" -name 'ssh_host_*' -print -quit | grep -q .; then
+    die "SSH host keys are still present in the rootfs; every DPU would share them"
+fi
+if [ -s "${ROOTFS}/etc/machine-id" ]; then
+    die "/etc/machine-id is not empty; it would be cloned across DPUs"
+fi
+chroot "$ROOTFS" systemctl is-enabled sshd-keygen.service >/dev/null 2>&1 || \
+    die "sshd-keygen.service is not enabled; host keys would never be generated"
+
+# ---------------------------------------------------------------------------
+# Cleanup -- policy-rc.d and the builder's resolv.conf must not ship
+# ---------------------------------------------------------------------------
+rm -f "${ROOTFS}/usr/sbin/policy-rc.d"
+: > "${ROOTFS}/etc/resolv.conf"
+ln -sf ../run/systemd/resolve/stub-resolv.conf "${ROOTFS}/etc/resolv.conf"
+chroot "$ROOTFS" apt-get clean
+rm -rf "${ROOTFS}/var/lib/apt/lists/"* "${ROOTFS}/tmp/"*
+
+echo "$KVER" > /work/kernel-release
+echo "==> Root filesystem configured for ${KVER}"

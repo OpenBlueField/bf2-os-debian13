@@ -1,0 +1,69 @@
+#!/bin/sh
+# Assert the kernel we are about to ship is the kernel this tree describes.
+#
+# This is the safety property the whole prebuilt-kernel scheme rests on.
+#
+# scripts/kernel-tag.sh names a kernel by hashing its inputs, and if an image
+# with that tag exists we pull it rather than compiling. That is a claim about
+# provenance, and claims can be wrong: a hand-pushed image, an input the hash
+# cannot see, a change to what the hash covers without a SCHEMA bump. A wrong
+# kernel does not fail loudly -- it produces a .bfb that builds green, flashes
+# fine, and then does not boot, or boots without the driver that keeps the
+# host's 25GbE alive.
+#
+# So we do not trust the tag. We re-resolve the config from this tree (`make
+# config`, 19 s) and compare it against the config baked into the kernel we
+# actually have. Cheap, and it converts "the tag says so" into "the bytes agree".
+#
+#   check-kernel-image <kernel-tree> <resolved-config>
+#
+#     kernel-tree       a directory holding boot/config-<release>, i.e. either
+#                       out/kernel/ or a pulled/exported kernel-image tree
+#     resolved-config   out/config/config, from `make config`
+set -eu
+
+tree="${1:?usage: check-kernel-image <kernel-tree> <resolved-config>}"
+resolved="${2:?usage: check-kernel-image <kernel-tree> <resolved-config>}"
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+
+[ -d "$tree" ]      || die "$tree is not a directory"
+[ -s "$resolved" ]  || die "$resolved is missing or empty (run 'make config')"
+
+# The tree may be an exported kernel-image (kernel-out/boot/...) or the
+# artifact export (boot/...). Accept either rather than making the caller care.
+for candidate in "$tree"/kernel-out/boot/config-* "$tree"/boot/config-*; do
+    [ -f "$candidate" ] && { shipped="$candidate"; break; }
+done
+[ -n "${shipped:-}" ] || die "no boot/config-* found under $tree"
+
+release=${shipped##*/config-}
+echo "==> kernel in $tree is release $release"
+
+# Compare the option lines only. Both files carry a generated header naming the
+# kernel version and a build timestamp, which differ for reasons that have
+# nothing to do with configuration.
+# Temp files rather than process substitution: this is /bin/sh, and <(...) is
+# a bashism that dash rejects at parse time.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+strip() { grep -E '^(CONFIG_|# CONFIG_)' "$1" | LC_ALL=C sort > "$2"; }
+strip "$resolved" "$tmp/want"
+strip "$shipped"  "$tmp/have"
+
+if diff_out=$(diff "$tmp/want" "$tmp/have"); then
+    n=$(wc -l < "$tmp/have")
+    echo "  ok  all $n config lines match what this tree resolves to"
+    echo "kernel image: OK"
+    exit 0
+fi
+
+echo "FAIL: the kernel does not match the config this tree resolves to." >&2
+echo "      A prebuilt kernel was reused for a tree it was not built from," >&2
+echo "      or scripts/kernel-tag.sh is missing an input (bump SCHEMA)." >&2
+echo >&2
+echo "      < wanted by this tree   > present in the kernel" >&2
+echo "$diff_out" | grep -E '^[<>]' | head -40 >&2
+n=$(echo "$diff_out" | grep -cE '^[<>]')
+[ "$n" -gt 40 ] && echo "      ... and $((n - 40)) more" >&2
+exit 1

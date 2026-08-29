@@ -1,0 +1,126 @@
+#!/bin/bash
+# Pack the kernel and installer initramfs into a flashable .bfb.
+#
+# Runs NATIVELY on the build host: the NVIDIA .debs only need
+# `dpkg-deb --extract`, so nothing here has to be emulated -- packing a ~200 MB
+# container under QEMU was pure waste.
+#
+# Packing is done by `bf2-tool pack` rather than NVIDIA's mlx-mkbfb. The two
+# are byte-compatible: repacking a vendor-produced BFB with bf2-tool reproduces it
+# exactly, and mlx-mkbfb validates and extracts bf2-tool output. That removes the
+# last Mellanox *executable* from this build; only the signed default.bfb and
+# boot_update2.cap remain, and those are data.
+
+set -Eeuo pipefail
+
+WORK=/work
+OUT=/out
+IMAGE_NAME="${IMAGE_NAME:-bf2-debian13}"
+BSP_DIR="${WORK}/bsp"
+BASE_BFB="${BSP_DIR}/lib/firmware/mellanox/boot/default.bfb"
+CAPSULE="${BSP_DIR}/lib/firmware/mellanox/boot/capsule/boot_update2.cap"
+BF2=/usr/local/bin/bf2-tool
+
+trap 'rc=$?; echo "ERROR: pack-bfb line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+KERNEL=${WORK}/vmlinuz
+INITRAMFS=${WORK}/installer-initramfs
+KVER=$(cat "${WORK}/kernel-release")
+
+[ -s "$KERNEL" ]    || die "missing kernel image"
+[ -s "$INITRAMFS" ] || die "missing installer initramfs"
+[ -x "$BF2" ]       || die "the bf2-tool binary was not copied in"
+[ -s "$BASE_BFB" ]  || die "missing ${BASE_BFB}"
+[ -s "$CAPSULE" ]   || die "missing ${CAPSULE}"
+
+# ---------------------------------------------------------------------------
+# Boot arguments
+# ---------------------------------------------------------------------------
+# NVIDIA's create_bfb writes two versions of this image and lets firmware pick.
+# Its v0 string carries 0x01000000/0x01800000 and its v2 string carries
+# 0x13010000 -- and on BlueField-2 only the v0 pair is real. Verified on the
+# hardware: ACPI SPCR reports pl011,mmio32,0x1000000; ttyAMA0 binds at MMIO
+# 0x1000000 and ttyAMA1 at 0x1800000; nothing lives at 0x13010000.
+#
+# So both versions are emitted (keeping whatever selection the firmware makes
+# working) but both carry the correct BlueField-2 addresses. A wrong earlycon
+# address is not fatal -- the real console comes from SPCR-derived ttyAMA0 plus
+# hvc0 -- but it silently discards every pre-driver boot message, which is
+# exactly what is needed to debug a kernel that dies early.
+# The strings themselves live in image/rootfs/rshim/, because the installed
+# system needs the v0 string too: it writes it into the UEFI boot option that
+# makes the card re-flashable (see bf2-rshim-bootentry). One source, so the
+# entry's command line cannot drift from what the BFB actually carries.
+for v in v0 v2; do
+    src="${WORK}/rshim-boot-args-${v}"
+    [ -s "$src" ] || die "missing ${src}"
+    cp "$src" "${WORK}/boot-args-${v}"
+done
+
+printf '%s' 'VenHw(F019E406-8C9C-11E5-8797-001ACA00BFC4)/Image' > "${WORK}/boot-path"
+# Verbatim the vendor string. All 15 distro variants of create_bfb write exactly
+# this (debian/12/create_bfb:630), and it is the closed UEFI that consumes it --
+# so a custom description is an untested deviation for no gain. Whether the
+# firmware keys off it at all is unknown; matching costs nothing.
+printf '%s' 'Linux from rshim'                                  > "${WORK}/boot-desc"
+
+cat > "${WORK}/info.json" <<EOF
+{
+  "Name": "Debian 13 BlueField-2 image",
+  "Debian": "trixie",
+  "Kernel": "${KVER}",
+  "BSP": "${BSP_VERSION:-unknown}",
+  "MLX5": "${MLX5:-1}"
+}
+EOF
+
+# ---------------------------------------------------------------------------
+# Pack
+# ---------------------------------------------------------------------------
+mkdir -p "$OUT"
+BFB="${OUT}/${IMAGE_NAME}.bfb"
+
+echo "==> Packing ${BFB}"
+"$BF2" pack \
+    --base "$BASE_BFB" \
+    --image "$KERNEL" \
+    --initramfs "$INITRAMFS" \
+    --capsule "$CAPSULE" \
+    --boot-args-v0 "${WORK}/boot-args-v0" \
+    --boot-args-v2 "${WORK}/boot-args-v2" \
+    --boot-path "${WORK}/boot-path" \
+    --boot-desc "${WORK}/boot-desc" \
+    --info "${WORK}/info.json" \
+    -o "$BFB"
+
+[ -s "$BFB" ] || die "bf2-tool pack produced no output"
+
+# ---------------------------------------------------------------------------
+# Structural validation: the container must round-trip byte-for-byte
+# ---------------------------------------------------------------------------
+echo "==> Verifying the BFB round-trips"
+EXTRACT=${WORK}/extracted
+rm -rf "$EXTRACT"; mkdir -p "$EXTRACT"
+( cd "$EXTRACT" && "$BF2" unpack -x "$BFB" >/dev/null )
+
+[ -s "${EXTRACT}/dump-image-v0" ]     || die "no kernel image inside the BFB"
+[ -s "${EXTRACT}/dump-initramfs-v0" ] || die "no initramfs inside the BFB"
+cmp "${EXTRACT}/dump-image-v0"     "$KERNEL"    || die "packed kernel differs from the input"
+cmp "${EXTRACT}/dump-initramfs-v0" "$INITRAMFS" || die "packed initramfs differs from the input"
+
+# Header sanity: 24-byte header, three little-endian u64, magic 0x13026642.
+python3 - "$BFB" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as fh:
+    w0, w1, w2 = struct.unpack("<QQQ", fh.read(24))
+magic = w0 & 0xFFFFFFFF
+if magic != 0x13026642:
+    raise SystemExit(f"ERROR: bad BFB magic 0x{magic:08x}, expected 0x13026642")
+print(f"    magic 0x{magic:08x}  image_len {w1 & 0xFFFFFFFF}  crc 0x{(w1 >> 32) & 0xFFFFFFFF:08x}")
+PY
+
+( cd "$OUT" && sha256sum "${IMAGE_NAME}.bfb" > "${IMAGE_NAME}.bfb.sha256" )
+
+echo "==> BFB complete: $(stat -c %s "$BFB") bytes"
+cat "${OUT}/${IMAGE_NAME}.bfb.sha256"

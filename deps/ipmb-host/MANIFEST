@@ -1,0 +1,18 @@
+# Sourced by image/scripts/build-deps. Shell syntax, no expansion tricks.
+
+URL=https://github.com/Mellanox/ipmb-host.git
+
+# 2019-09-18, the tip of master and the only commit that matters -- upstream has
+# not moved since. Pinned rather than tracked: see deps/README.md rule 1.
+COMMIT=4f079615af13477a4e9bbbd2ff12058f348f933d
+
+# SPDX-License-Identifier: GPL-2.0+ in ipmb_host.c, MODULE_LICENSE("GPL v2").
+LICENCE=GPL-2.0+
+
+# Module names the build must find afterwards, without the .ko.
+#
+# Hyphen, not underscore: upstream's Kbuild says `obj-m += ipmb-host.o`, so the
+# file on disk is ipmb-host.ko. At runtime either spelling works -- modprobe and
+# the kernel treat - and _ as equivalent in module names, and `lsmod` reports it
+# as ipmb_host -- but this assertion checks a filename, so it has to match.
+MODULES=ipmb-host

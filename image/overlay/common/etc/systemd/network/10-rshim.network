@@ -1,0 +1,17 @@
+# RShim/TMFIFO link to the PCIe host.
+#
+# Matched by driver, not by name: without NVIDIA's udev rules this interface
+# comes up as plain eth0 inside Debian, which is indistinguishable by name from
+# a physical port. On the host this link surfaces as `tmfifo_net0` under the
+# vendor rshim daemon, or as `dpu` under `bf2-tool net` -- the DPU side is matched by
+# driver either way, so the host-side name does not matter here.
+
+[Match]
+Driver=virtio_net
+
+[Network]
+Address=192.168.100.2/24
+LinkLocalAddressing=no
+
+[Link]
+RequiredForOnline=no

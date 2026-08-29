@@ -1,0 +1,27 @@
+#!/bin/sh
+# Make the root filesystem writable.
+#
+# The eMMC on a BlueField-2 is soldered down and has finite write endurance, so
+# the root filesystem is mounted read-only by default. Use `rw`, make changes,
+# then `ro` again.
+
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+state() {
+    if findmnt -no OPTIONS / | grep -qE '(^|,)rw(,|$)'; then echo rw; else echo ro; fi
+}
+
+if [ "$(state)" = rw ]; then
+    echo "rw: / is already writable"
+else
+    mount -o remount,rw /
+    echo "rw: / is now writable"
+fi
+
+# The ESP is only written when GRUB is updated, but keep the pair symmetrical.
+if findmnt -no TARGET /boot/efi >/dev/null 2>&1; then
+    mount -o remount,rw /boot/efi 2>/dev/null && echo "rw: /boot/efi is now writable" || true
+fi
+
+echo "rw: remember to run 'ro' when you are done"

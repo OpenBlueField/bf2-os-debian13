@@ -1,0 +1,17 @@
+[Unit]
+Description=Generate per-machine identity on first boot
+Documentation=man:machine-id(5) man:ssh-keygen(1)
+# Root must be mounted; run before anything that needs the identity.
+After=local-fs.target
+Before=sshd-keygen.service ssh.service systemd-networkd.service
+# systemd-networkd derives its default DHCP DUID from the machine-id, so the
+# identity has to exist before it starts or the DUID changes on the next boot.
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bf2-firstboot
+
+[Install]
+WantedBy=multi-user.target

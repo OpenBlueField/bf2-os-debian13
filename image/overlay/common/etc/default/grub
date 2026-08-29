@@ -1,0 +1,14 @@
+# GRUB configuration for the installed system (booting from eMMC).
+#
+# The earlycon address is verified against this hardware: ACPI SPCR reports
+# pl011,mmio32,0x1000000 and ttyAMA0 binds at MMIO 0x1000000. A wrong address
+# still boots -- it just silently discards every pre-driver message, which is
+# exactly what you need when a kernel dies early.
+GRUB_DEFAULT=0
+GRUB_TIMEOUT=3
+GRUB_DISTRIBUTOR="Debian"
+GRUB_CMDLINE_LINUX="console=hvc0 console=ttyAMA0 earlycon=pl011,0x01000000"
+GRUB_CMDLINE_LINUX_DEFAULT=""
+GRUB_TERMINAL="console serial"
+GRUB_DISABLE_OS_PROBER=true
+GRUB_DISABLE_RECOVERY=true

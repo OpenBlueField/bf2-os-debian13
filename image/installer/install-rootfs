@@ -1,0 +1,277 @@
+#!/bin/sh
+# Runs from the streamed initramfs. Installs Debian onto the DPU eMMC and
+# reboots into it. Progress is reported to the host through the RShim log so a
+# serial cable is not required.
+
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+DISK=/dev/mmcblk0
+EFI_PART=${DISK}p1
+ROOT_PART=${DISK}p2
+TARGET=/target
+# Every one of these is a private copy of the real binary. The normal paths are
+# occupied by BusyBox applets, which have narrower option sets.
+BF2=/usr/libexec/bf2
+MKFS_EXT4=${BF2}/mke2fs
+MKFS_FAT=${BF2}/mkfs.fat
+SFDISK=${BF2}/sfdisk
+BLOCKDEV=${BF2}/blockdev
+TAR=${BF2}/tar
+XZ=${BF2}/xz
+PAYLOAD=/payload/rootfs.tar.xz
+
+exec </dev/console >/dev/console 2>&1
+
+# --- progress reporting ----------------------------------------------------
+RSH_LOG=
+
+find_rsh_log() {
+    [ -n "$RSH_LOG" ] && [ -w "$RSH_LOG" ] && return 0
+    for candidate in \
+        /sys/bus/platform/drivers/mlxbf-bootctl/*/rsh_log \
+        /sys/bus/platform/devices/*/rsh_log \
+        /sys/devices/platform/*/rsh_log
+    do
+        if [ -w "$candidate" ]; then RSH_LOG=$candidate; return 0; fi
+    done
+    return 1
+}
+
+# mlxbf-bootctl accepts INFO, WARN, ERR and ASSERT prefixes.
+rlog() {
+    level=$1; shift
+    find_rsh_log && printf '%s %s\n' "$level" "$*" > "$RSH_LOG" 2>/dev/null
+    return 0
+}
+
+status() { echo "INFO: $*"; rlog INFO "$*"; }
+warn()   { echo "WARNING: $*"; rlog WARN "$*"; }
+
+fail() {
+    echo
+    echo "ERROR: $*"
+    rlog ERR "$*"
+    rlog ERR "Installation failed"
+    echo "Installer stopped before rebooting. Dropping to an initramfs shell."
+    exec sh
+}
+
+run() { echo "+ $*"; "$@" || fail "command failed: $*"; }
+
+echo
+echo "Debian 13 installer for BlueField-2"
+echo "WARNING: this erases ${DISK}"
+echo
+rlog INFO "Debian 13 BF2 installer started"
+
+# Verify the private tools before touching the disk. A BusyBox applet here means
+# a wrong option set and a failure partway through the install, after the eMMC
+# has already been erased.
+for tool in "$MKFS_EXT4" "$MKFS_FAT" "$SFDISK" "$BLOCKDEV" "$TAR" "$XZ"; do
+    [ -x "$tool" ] || fail "installer tool missing: ${tool}"
+    if [ -x /bin/busybox ] && cmp -s "$tool" /bin/busybox; then
+        fail "installer tool ${tool} is the BusyBox applet, not the real binary"
+    fi
+done
+
+# --- wait for the eMMC -----------------------------------------------------
+# Both controller drivers are built into the kernel, so nothing to modprobe.
+udevadm trigger --action=add 2>/dev/null || true
+udevadm settle --timeout=30 2>/dev/null || true
+
+status "Waiting for BlueField eMMC"
+attempt=0
+while [ ! -b "$DISK" ] && [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    echo "Waiting for ${DISK} (${attempt}/60)"
+    sleep 1
+done
+[ -b "$DISK" ] || fail "${DISK} never appeared (dwmmc_bluefield / sdhci-dwcmshc)"
+
+# --- partition -------------------------------------------------------------
+status "Partitioning ${DISK}"
+"$SFDISK" --wipe always --wipe-partitions always "$DISK" <<'EOF' || fail "sfdisk failed"
+label: gpt
+first-lba: 2048
+
+start=2048, size=524288, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Debian root"
+EOF
+
+sync
+"$BLOCKDEV" --rereadpt "$DISK" 2>/dev/null || true
+udevadm settle --timeout=30 2>/dev/null || true
+
+attempt=0
+while { [ ! -b "$EFI_PART" ] || [ ! -b "$ROOT_PART" ]; } && [ "$attempt" -lt 30 ]; do
+    attempt=$((attempt + 1)); sleep 1
+done
+[ -b "$EFI_PART" ]  || fail "${EFI_PART} did not appear"
+[ -b "$ROOT_PART" ] || fail "${ROOT_PART} did not appear"
+
+# --- format ----------------------------------------------------------------
+status "Creating eMMC filesystems"
+[ -x "$MKFS_FAT" ]  || fail "real FAT formatter missing: ${MKFS_FAT}"
+[ -x "$MKFS_EXT4" ] || fail "real ext4 formatter missing: ${MKFS_EXT4}"
+# mkfs.fat may warn that it cannot initialise CP850 in a locale-less initramfs
+# and fall back to its internal table. That is expected, not a failure.
+run "$MKFS_FAT" -F 32 -n BF2EFI "$EFI_PART"
+run "$MKFS_EXT4" -t ext4 -F -L BF2ROOT "$ROOT_PART"
+
+run mkdir -p "$TARGET"
+run mount "$ROOT_PART" "$TARGET"
+run mkdir -p "$TARGET/boot/efi"
+run mount "$EFI_PART" "$TARGET/boot/efi"
+
+# --- unpack ----------------------------------------------------------------
+status "Extracting Debian root filesystem"
+[ -s "$PAYLOAD" ] || fail "payload missing: ${PAYLOAD}"
+# Real GNU tar, driving real xz explicitly. --xattrs preserves file
+# capabilities (iputils-ping's cap_net_raw, for one); BusyBox tar has no such
+# option and rejects the command outright.
+"$TAR" --use-compress-program="$XZ" -xpf "$PAYLOAD" \
+    --numeric-owner --xattrs --xattrs-include='*' \
+    -C "$TARGET" || fail "root filesystem extraction failed"
+
+# Read-only root by default. The BlueField-2's eMMC is soldered down and cannot
+# be replaced, so the fewer writes it sees the longer it lives -- and a DPU is
+# power-cycled with its host, so an unclean shutdown is routine rather than
+# exceptional. Use the `rw` and `ro` commands to toggle when changes are needed.
+#
+# noatime matters as much as ro: without it every read updates an inode.
+# /tmp, /var/tmp and /var/log are tmpfs so ordinary runtime churn never reaches
+# the flash at all.
+cat > "$TARGET/etc/fstab" <<'EOF'
+LABEL=BF2ROOT /         ext4 ro,noatime,errors=remount-ro 0 1
+LABEL=BF2EFI  /boot/efi vfat ro,noatime,umask=0077        0 2
+
+tmpfs         /tmp      tmpfs rw,nosuid,nodev,size=256m,mode=1777 0 0
+tmpfs         /var/tmp  tmpfs rw,nosuid,nodev,size=64m,mode=1777  0 0
+tmpfs         /var/log  tmpfs rw,nosuid,nodev,size=64m,mode=0755  0 0
+EOF
+
+run mount -t proc proc "$TARGET/proc"
+run mount -t sysfs sysfs "$TARGET/sys"
+run mount --rbind /dev "$TARGET/dev"
+mount --make-rslave "$TARGET/dev" 2>/dev/null || true
+run mount -t tmpfs tmpfs "$TARGET/run"
+
+EFIVARS="${TARGET}/sys/firmware/efi/efivars"
+if [ -d "$EFIVARS" ] && ! grep -q " ${EFIVARS} " /proc/mounts 2>/dev/null; then
+    mount -t efivarfs efivarfs "$EFIVARS" || \
+        warn "could not mount efivarfs; startup.nsh will be the fallback"
+fi
+
+# --- bootloader ------------------------------------------------------------
+status "Installing the removable-media UEFI boot path"
+chroot "$TARGET" /usr/sbin/grub-install \
+    --target=arm64-efi --efi-directory=/boot/efi \
+    --bootloader-id=debian --no-nvram --removable || fail "grub-install failed"
+chroot "$TARGET" /usr/sbin/grub-mkconfig -o /boot/grub/grub.cfg || fail "grub-mkconfig failed"
+
+[ -s "$TARGET/boot/efi/EFI/BOOT/BOOTAA64.EFI" ] || fail "GRUB did not create EFI/BOOT/BOOTAA64.EFI"
+[ -s "$TARGET/boot/grub/grub.cfg" ]             || fail "grub-mkconfig produced no grub.cfg"
+
+# BlueField UEFI does not always try the removable-media path when it has no
+# valid Boot#### entry, so provide an EDK II shell fallback as well. CRLF is
+# required: the shell will not parse a LF-only script.
+printf '@echo -off\r\nfs0:\\EFI\\BOOT\\BOOTAA64.EFI\r\n' > "$TARGET/boot/efi/startup.nsh" \
+    || fail "could not write startup.nsh"
+
+status "Creating persistent UEFI boot entry"
+
+# Clear the whole UEFI variable store first -- not just our own stale entries.
+#
+# This used to remove only entries labelled "Debian BF2", on the reasoning that
+# each install writes one referencing the ESP's partition GUID and reinstalling
+# makes a new GUID, so they pile up. True, but far too narrow. Every vendor
+# installer wipes the lot (bfb-build/common/install.env/common:323-326):
+#
+#     bfbootmgr --cleanall
+#     rm -f /sys/firmware/efi/efivars/Boot*
+#     rm -f /sys/firmware/efi/efivars/dump-*
+#
+# The store is small and shared, and BlueField UEFI must write into it on every
+# RShim flash to record the boot option for the streamed image. Fill it and the
+# flash falls through to whatever is already on eMMC -- nothing gets re-imaged
+# and the flash looks like it worked. What fills it is
+# accumulated Boot#### entries, the ~35 auto-created network options this
+# firmware regenerates anyway, and efi-pstore crash dumps.
+#
+# NOTE the trailing [[:space:]] before .* -- efibootmgr prints
+#   Boot0021* Debian BF2<TAB>HD(1,GPT,...)/File(\EFI\BOOT\BOOTAA64.EFI)
+# so anchoring with $ straight after the label matches nothing.
+removed=0
+for entry in $(chroot "$TARGET" /usr/bin/efibootmgr 2>/dev/null \
+    | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\?[[:space:]].*/\1/p' || true); do
+    if chroot "$TARGET" /usr/bin/efibootmgr -q -B -b "$entry" >/dev/null 2>&1; then
+        removed=$((removed + 1))
+    else
+        warn "could not remove UEFI entry Boot${entry}"
+    fi
+done
+echo "+ removed ${removed} UEFI boot entr(y|ies) via efibootmgr"
+
+# Second pass, raw. efibootmgr only walks BootOrder, so entries left outside it
+# -- by a firmware recovery, or by a half-finished install -- survive the loop
+# above, and it never touches the crash dumps at all. Both carry the immutable
+# attribute, hence chattr first. BootOrder/BootCurrent/BootNext are deliberately
+# left alone: efibootmgr keeps BootOrder consistent as it deletes, and a stale
+# reference to a removed entry is skipped harmlessly by firmware.
+chroot "$TARGET" /bin/sh -c '
+    d=/sys/firmware/efi/efivars
+    [ -d "$d" ] || exit 0
+    n=0
+    for f in "$d"/Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]-* "$d"/dump-*; do
+        [ -e "$f" ] || continue
+        /usr/bin/chattr -i "$f" 2>/dev/null
+        rm -f "$f" 2>/dev/null && n=$((n + 1))
+    done
+    echo "+ removed $n leftover UEFI variable(s): stale entries and crash dumps"
+' || warn "raw efivars cleanup failed; the variable store may still be full"
+
+if chroot "$TARGET" /usr/bin/efibootmgr --create \
+    --disk "$DISK" --part 1 --label "Debian BF2" \
+    --loader '\EFI\BOOT\BOOTAA64.EFI'
+then
+    entries=$(chroot "$TARGET" /usr/bin/efibootmgr 2>&1 || true)
+    echo "$entries"
+    echo "$entries" | grep -Fq "Debian BF2" || \
+        warn "UEFI entry not visible after creation; startup.nsh remains"
+else
+    warn "efibootmgr could not write NVRAM; startup.nsh remains"
+fi
+
+# The entry that keeps this card re-flashable.
+#
+# Without it, streaming a BFB re-images nothing: BlueField UEFI's auto-created
+# RShim option is a bare VenHw(F019E406-...) with no File() component, so there
+# is nothing to execute, and the firmware falls through to the OS on eMMC. That
+# stub is already first in BootOrder, which is why reordering never helped.
+# Verified on this hardware with `bcfg boot dump` from the UEFI shell.
+status "Creating the RShim boot entry (keeps the card re-flashable)"
+if chroot "$TARGET" /usr/local/sbin/bf2-rshim-bootentry; then
+    chroot "$TARGET" /usr/bin/efibootmgr -v 2>/dev/null \
+        | sed -n 's/^\(Boot[0-9A-Fa-f]\{4\}\)\*\?[[:space:]]\{1,\}Linux from rshim.*/+ \1 Linux from rshim/p'
+else
+    warn "could not create the RShim boot entry -- this card will need its eMMC"
+    warn "cleared before it can be re-imaged from a streamed BFB"
+fi
+
+run sync
+umount -R "$TARGET" 2>/dev/null || true
+run sync
+
+status "Installation finished"
+# bfb-install does not treat "Installation finished" as terminal; "Rebooting..."
+# is one of its explicit exit conditions and must go through rsh_log.
+status "Rebooting..."
+sleep 3
+reboot -f
+fail "reboot returned unexpectedly"

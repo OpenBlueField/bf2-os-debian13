@@ -1,0 +1,16 @@
+[Unit]
+Description=Configure the BlueField-2 ConnectX eSwitch topology
+Documentation=https://docs.kernel.org/networking/device_drivers/ethernet/mellanox/mlx5/switchdev.html
+# Devices must exist before the eSwitch mode can be read or set.
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
+# The topology has to be in place before anything tries to address it.
+Before=network-pre.target systemd-networkd.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bf2-mlx5-setup
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

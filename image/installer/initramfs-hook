@@ -1,0 +1,51 @@
+#!/bin/sh
+# initramfs-tools hook: pack the installer's tools and the Debian payload.
+
+set -e
+
+PREREQ="busybox"
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+PAYLOAD_SRC=/payload/rootfs.tar.xz
+PRIVATE_DIR=/usr/libexec/bf2
+
+# EVERY tool the installer depends on goes to a private path.
+#
+# BusyBox's hook runs before this one and hardlinks its applets across the
+# normal locations. copy_exec then sees the path already occupied and silently
+# declines to replace it with the real binary -- so the installer would get a
+# BusyBox applet with a different, smaller option set. That is not hypothetical:
+# it cost a failed install via `tar: unrecognized option '--xattrs'`, and it is
+# the same mechanism behind the better-known `mkfs.ext4: applet not found`.
+#
+# Copying to a path BusyBox never claims sidesteps the collision entirely, and
+# build-installer asserts afterwards that none of these is the BusyBox binary.
+mkdir -p "${DESTDIR}${PRIVATE_DIR}"
+for tool in \
+    /usr/sbin/mke2fs \
+    /usr/sbin/mkfs.fat \
+    /usr/sbin/sfdisk \
+    /usr/sbin/blockdev \
+    /usr/bin/tar \
+    /usr/bin/xz
+do
+    [ -x "$tool" ] || { echo "initramfs-hook: missing ${tool}" >&2; exit 1; }
+    copy_exec "$tool" "${PRIVATE_DIR}/$(basename "$tool")"
+done
+
+# Tools used only for their common behaviour, where a BusyBox applet is fine.
+for binary in /usr/bin/chroot /usr/bin/mountpoint; do
+    [ -x "$binary" ] && copy_exec "$binary" || true
+done
+
+# The Debian root filesystem the installer will unpack onto the eMMC.
+[ -s "$PAYLOAD_SRC" ] || { echo "initramfs-hook: missing ${PAYLOAD_SRC}" >&2; exit 1; }
+mkdir -p "${DESTDIR}/payload"
+cp "$PAYLOAD_SRC" "${DESTDIR}/payload/rootfs.tar.xz"
+
+exit 0

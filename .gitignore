@@ -1,0 +1,24 @@
+# Build output.
+/out/
+
+# Nothing below is ever part of this repository, and the CI lint job fails the
+# build if any of it appears. They are listed here so an accidental `git add -A`
+# in a working tree that also holds the private build cannot publish them:
+#
+#   dist/, dpu.tar.gz   release bundles that embed a root password hash AND
+#                       NVIDIA's signed boot chain
+#   research/           clones of NVIDIA's repos, each with its own .git
+#   tftp/               netboot scratch, incl. a Microsoft-signed BOOTAA64.EFI
+#   KNOWLEDGE.md        the private engineering log
+/dist/
+/tftp/
+/research/
+/dpu.tar.gz
+/KNOWLEDGE.md
+/CLAUDE.md
+/screenshot.png
+
+# Build artefacts, wherever they land.
+*.bfb
+*.bfb.sha256
+*.tar.xz

@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Assert a .bfb's images are in canonical stream order.
+
+A BFB is consumed as a *stream*: the boot ROM, ATF and UEFI read images in the
+order they arrive, and each header carries a bitmap of the IDs still to come.
+Order is therefore semantic, not cosmetic.
+
+This test exists because getting it wrong is invisible. A mis-ordered container
+unpacks cleanly, passes every CRC, and holds exactly the right images -- and
+then UEFI cannot resolve the kernel and silently falls through to whatever is
+already on the eMMC. That cost nine flash cycles to diagnose once. It costs two
+seconds to check here.
+
+The oracle is deliberately NOT this project's own image table: checking our
+ordering against the table we order by would pass happily on a corrupted table.
+Instead we use NVIDIA's own default.bfb -- already downloaded by the build --
+whose image sequence must appear as an ordered subsequence of ours. That is
+self-maintaining: if a future BSP reorders, this test says so.
+
+    check-bfb-order <ours.bfb> [vendor-default.bfb]
+"""
+
+import os
+import sys
+import zlib
+
+MAGIC = 0x13026642
+HEADER_LEN = 24
+
+# Only the IDs this test reasons about by name. The rest stay numeric -- an
+# exhaustive table here would be another copy of the thing we refuse to trust.
+NAMES = {50: "info", 52: "capsule", 62: "image", 63: "initramfs"}
+
+
+def name(i):
+    return f"{NAMES.get(i, '?')}({i})" if i in NAMES else str(i)
+
+
+def parse(path):
+    """Walk a BFB. Independent of bf2-tool: a shared parser would forgive a
+    shared bug. Header is three little-endian u64:
+
+        w0: magic:32 | major:4 | minor:4 | gap:4 | next_ver:4 | cur_ver:4
+            | header_len/8:4 | id:8
+        w1: payload_len:32 | crc32:32
+        w2: bitmap of image IDs that appear AFTER this one
+    """
+    buf = open(path, "rb").read()
+    out, pos = [], 0
+    while pos + HEADER_LEN <= len(buf):
+        w0 = int.from_bytes(buf[pos:pos + 8], "little")
+        w1 = int.from_bytes(buf[pos + 8:pos + 16], "little")
+        w2 = int.from_bytes(buf[pos + 16:pos + 24], "little")
+        if (w0 & 0xFFFFFFFF) != MAGIC:
+            if all(b == 0 for b in buf[pos:]):
+                break                      # trailing padding is normal
+            sys.exit(f"FAIL: bad magic at offset {pos} in {path}")
+        hdr = ((w0 >> 52) & 0xF) * 8
+        if hdr != HEADER_LEN:
+            sys.exit(f"FAIL: unsupported header length {hdr} at offset {pos}")
+        length = w1 & 0xFFFFFFFF
+        padded = (length + 7) // 8 * 8
+        # The stored CRC covers the payload AND its zero padding. Only payloads
+        # whose length is not already a multiple of 8 expose the difference, so
+        # getting it wrong still validates most images -- it first bites on id
+        # 31 in a real vendor BFB, which is exactly how this was rediscovered.
+        body = buf[pos + hdr:pos + hdr + padded]
+        out.append({
+            "id": (w0 >> 56) & 0xFF,
+            "version": (w0 >> 48) & 0xF,
+            "len": length,
+            "crc": (w1 >> 32) & 0xFFFFFFFF,
+            "bitmap": w2,
+            "data": body,
+            "offset": pos,
+        })
+        pos += hdr + padded
+    if not out:
+        sys.exit(f"FAIL: {path} contains no images")
+    return out
+
+
+def check_subsequence(ours, vendor):
+    """Every vendor image ID must appear in ours, in the same relative order."""
+    want = [i["id"] for i in vendor]
+    got = [i["id"] for i in ours]
+    it = iter(got)
+    missing = [w for w in want if not any(g == w for g in it)]
+    if missing:
+        sys.exit(
+            "FAIL: the vendor boot-chain order is not preserved.\n"
+            f"       first divergence at id {name(missing[0])}\n"
+            f"       vendor: {' '.join(str(i) for i in want)}\n"
+            f"       ours:   {' '.join(str(i) for i in got)}\n"
+            "       This container will pass CRC, unpack cleanly, and not boot."
+        )
+    print(f"  ok  vendor's {len(want)} images are an ordered subsequence of our {len(got)}")
+
+
+def check_tail(ours):
+    """Invariants for the images we add, which the subsequence cannot constrain."""
+    ids = [i["id"] for i in ours]
+    pos = {i: n for n, i in enumerate(ids)}
+
+    def require(cond, msg):
+        if not cond:
+            sys.exit(f"FAIL: {msg}\n       order: {' '.join(str(i) for i in ids)}\n"
+                     "       This container will pass CRC, unpack cleanly, and not boot.")
+
+    for a, b in ((52, 62), (52, 63), (50, 62)):
+        if a in pos and b in pos:
+            require(pos[a] < pos[b], f"{name(a)} must precede {name(b)}")
+    if 62 in pos and 63 in pos:
+        require(ids[-2:] == [62, 63],
+                f"{name(62)} then {name(63)} must be the last two images, "
+                f"got {' '.join(str(i) for i in ids[-2:])}")
+    print(f"  ok  tail invariants hold ({' '.join(name(i) for i in ids[-4:])})")
+
+
+def check_bitmaps(ours):
+    """Recompute each header's following-images bitmap from the stream itself.
+
+    This is an ordering property expressed inside the format, so a mis-ordered
+    container and a mis-computed bitmap are the same bug seen twice. Recomputing
+    it independently catches a serialiser that is self-consistently wrong.
+    """
+    ids = [i["id"] for i in ours]
+    for n, img in enumerate(ours):
+        expect = 0
+        for later in ids[n + 1:]:
+            expect |= 1 << later
+        if img["bitmap"] != expect:
+            sys.exit(
+                f"FAIL: image {n} (id {name(img['id'])}, offset {img['offset']}) "
+                f"declares following-images 0x{img['bitmap']:016x}, "
+                f"stream says 0x{expect:016x}"
+            )
+    print(f"  ok  all {len(ours)} following-image bitmaps match the actual order")
+
+
+def check_crcs(ours):
+    for n, img in enumerate(ours):
+        got = zlib.crc32(img["data"]) & 0xFFFFFFFF
+        if got != img["crc"]:
+            sys.exit(f"FAIL: image {n} (id {name(img['id'])}) crc32 "
+                     f"0x{got:08x} != declared 0x{img['crc']:08x}")
+    print(f"  ok  all {len(ours)} payload CRC32s verify")
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    ours = parse(sys.argv[1])
+    print(f"==> {sys.argv[1]}: {len(ours)} images")
+    check_crcs(ours)
+    check_bitmaps(ours)
+    check_tail(ours)
+    vendor = sys.argv[2] if len(sys.argv) > 2 else None
+    if vendor and os.path.isfile(vendor):
+        check_subsequence(ours, parse(vendor))
+    elif vendor:
+        # Not fatal: the vendor file is an export of the build, and someone
+        # checking a .bfb by hand will not always have it. Say so plainly
+        # rather than dying in a traceback.
+        print(f"  --  {vendor} not present; the vendor-subsequence check is skipped")
+    else:
+        print("  --  no vendor default.bfb given; subsequence check skipped")
+    print("image order: OK")
+
+
+if __name__ == "__main__":
+    main()

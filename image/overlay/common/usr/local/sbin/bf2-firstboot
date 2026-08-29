@@ -1,0 +1,77 @@
+#!/bin/sh
+# Generate this machine's identity on first boot, then hand back to read-only.
+#
+# Necessary because the image ships with NO ssh host keys and an EMPTY
+# /etc/machine-id -- deliberately, so a fleet does not share them. Debian's
+# sshd-keygen.service would normally create the keys, but it carries
+# ConditionPathIsReadWrite=/etc/ssh and is therefore skipped on a read-only
+# root, leaving sshd unable to start. So do it here, with /etc briefly writable.
+#
+# Idempotent: on every later boot the work is already done and this exits early
+# without ever remounting anything.
+
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+log() { echo "bf2-firstboot: $*" >&2; }
+
+# When systemd finds /etc/machine-id empty on a read-only root it generates a
+# transient ID, writes it to /run/machine-id and bind-mounts that over
+# /etc/machine-id. So "is /etc/machine-id non-empty" is NOT a usable test for
+# whether we have an identity: it reads back full of an ID that is regenerated
+# from scratch on every boot. The bind mount is the tell.
+#
+# This matters well beyond the journal. systemd-networkd derives its default
+# DHCPv4 DUID from the machine-id, so an uncommitted one means the DPU presents
+# a brand-new client identity to the DHCP server after every reboot -- and gets
+# a brand-new address off the pool every time.
+machine_id_is_transient() {
+    findmnt -no TARGET /etc/machine-id >/dev/null 2>&1
+}
+
+needs_identity=0
+if machine_id_is_transient; then needs_identity=1; fi
+[ -s /etc/machine-id ] || needs_identity=1
+for t in rsa ecdsa ed25519; do
+    [ -s "/etc/ssh/ssh_host_${t}_key" ] || needs_identity=1
+done
+
+if [ "$needs_identity" -eq 0 ]; then
+    exit 0
+fi
+
+log "generating per-machine identity"
+
+was_ro=0
+if ! findmnt -no OPTIONS / | grep -qE '(^|,)rw(,|$)'; then
+    was_ro=1
+    mount -o remount,rw / || { log "ERROR: could not remount / writable"; exit 1; }
+fi
+
+# --commit writes the transient ID that is already in use to disk and unmounts
+# it, so the value stays the same across the transition rather than the machine
+# acquiring a second identity mid-boot. It requires /etc to be writable and
+# /etc/machine-id to still be a mount point, which is exactly the state above.
+if machine_id_is_transient; then
+    systemd-machine-id-setup --commit >/dev/null 2>&1 || \
+        log "WARNING: could not commit the transient machine-id -- the DHCP DUID will keep changing"
+    log "machine-id: $(cat /etc/machine-id 2>/dev/null)"
+elif [ ! -s /etc/machine-id ]; then
+    systemd-machine-id-setup >/dev/null 2>&1 || \
+        log "WARNING: could not generate a machine-id"
+    log "machine-id: $(cat /etc/machine-id 2>/dev/null)"
+fi
+
+ssh-keygen -A
+for t in rsa ecdsa ed25519; do
+    [ -s "/etc/ssh/ssh_host_${t}_key" ] || { log "ERROR: ssh_host_${t}_key was not created"; exit 1; }
+done
+log "ssh host keys generated"
+
+sync
+
+if [ "$was_ro" -eq 1 ]; then
+    mount -o remount,ro / || log "WARNING: could not return / to read-only"
+fi
+
+log "identity complete"

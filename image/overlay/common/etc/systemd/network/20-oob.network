@@ -1,0 +1,28 @@
+# Out-of-band 1GbE management port (the RJ45 on the DPU faceplate).
+#
+# Driver is mlxbf_gige; the PHY behind it is a Micrel KSZ9031. Named
+# enamlnxbf17i0 on this hardware, but matched by driver so the name does not
+# matter.
+
+[Match]
+Driver=mlxbf_gige
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+UseDomains=yes
+
+# Identify to the DHCP server by MAC rather than by DUID.
+#
+# networkd's default (ClientIdentifier=duid) derives the DUID from
+# /etc/machine-id, which makes the lease only as stable as that file -- and on a
+# read-only root a machine-id that never got committed is regenerated on every
+# boot, so the DPU looks like a different client each time and collects a new
+# address off the pool. bf2-firstboot commits the machine-id, but keying on the
+# burned-in MAC removes the dependency altogether and is what a router's
+# address-reservation UI expects to match on anyway.
+ClientIdentifier=mac
+
+[Link]
+RequiredForOnline=no

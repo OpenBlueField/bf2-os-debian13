@@ -1,0 +1,65 @@
+#!/bin/sh
+# Assert the RShim boot arguments are consistent and carry the right addresses.
+#
+# The same string reaches two places: the .bfb (as the boot-args images) and
+# /usr/lib/bf2/rshim-boot-args in the installed system, where
+# bf2-rshim-bootentry reads it. If they drift, a card boots with different
+# arguments depending on how it was started -- and the difference is invisible
+# until something does not appear on the console.
+#
+# The addresses are a hardware fact that cost real debugging to establish. On
+# BlueField-2 the PL011s are at 0x01000000 (UART0) and 0x01800000 (UART1),
+# confirmed against ACPI SPCR and /proc/iomem. Nothing is mapped at 0x13010000
+# -- that belongs to a different BlueField generation. A wrong earlycon address
+# still boots; it just silently discards every pre-driver message, which is
+# exactly the output you need when a kernel dies early.
+#
+#   check-boot-args <source-dir>
+set -eu
+
+src="${1:?usage: check-boot-args <source-dir>}"
+
+fail=0
+note() { echo "  FAIL: $*" >&2; fail=1; }
+ok()   { echo "  ok  $*"; }
+
+v0="$src/rshim/boot-args-v0"
+v2="$src/rshim/boot-args-v2"
+[ -s "$v0" ] || { echo "FAIL: $v0 is missing" >&2; exit 1; }
+[ -s "$v2" ] || { echo "FAIL: $v2 is missing" >&2; exit 1; }
+
+# v0 is the pair that is real on BF2 and must name both UARTs.
+for addr in 0x01000000 0x01800000; do
+    grep -q "earlycon=pl011,$addr" "$v0" \
+        && ok "v0 carries earlycon $addr" \
+        || note "v0 does not carry earlycon=pl011,$addr"
+done
+
+# 0x13010000 is a different BlueField generation. Nothing is mapped there on
+# BF2, so an earlycon pointing at it discards every early message in silence.
+for f in "$v0" "$v2"; do
+    if grep -q "0x13010000" "$f"; then
+        note "$(basename "$f") references 0x13010000, which is not mapped on BlueField-2"
+    fi
+done
+[ "$fail" = 0 ] && ok "no reference to the wrong-generation address 0x13010000"
+
+# The console list must reach a getty the operator can actually use: hvc0 is
+# the RShim console, ttyAMA0 the physical UART.
+for c in hvc0 ttyAMA0; do
+    grep -q "console=$c" "$v0" || note "v0 does not set console=$c"
+done
+[ "$fail" = 0 ] && ok "v0 sets console=hvc0 and console=ttyAMA0"
+
+# The installed system reads its copy from this same file, so a drift here
+# would mean a card that boots differently from RShim than from eMMC.
+if grep -q 'boot-args-v0 "${ROOTFS}/usr/lib/bf2/rshim-boot-args"' "$src/configure-rootfs" 2>/dev/null; then
+    ok "the installed system's copy is installed from boot-args-v0"
+else
+    note "configure-rootfs no longer installs rshim-boot-args from boot-args-v0"
+fi
+
+echo
+[ "$fail" = 0 ] && { echo "boot args: OK"; exit 0; }
+echo "boot args: FAILED" >&2
+exit 1

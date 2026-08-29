@@ -1,0 +1,106 @@
+Subject: [PATCH] ipmb_host: port to Linux 6.x kernel APIs
+
+Upstream targets Linux 4.14 (CentOS 7, 2019) and does not build against 6.12.
+Five mechanical changes, none of them behavioural:
+
+  * ipmi_smi_t was removed in 5.0; it is now `struct ipmi_smi *`.
+  * ipmi_register_smi() lost its `struct ipmi_device_id *` parameter when it
+    became a macro over ipmi_add_smi() (4.19). The `ipmi_id` field it used to
+    fill is deliberately left in place -- it is now unused, but removing it
+    would widen the diff for no gain.
+  * The i2c probe callback dropped its `const struct i2c_device_id *` argument
+    when .probe_new was folded back into .probe (6.3).
+  * The i2c remove callback returns void rather than int (6.1).
+  * ipmb_checksum() is now exported by the kernel itself from <linux/ipmi.h>,
+    with a different signature -- `(data, size)` against this driver's
+    `(data, size, start)`. The local static helper is renamed to
+    ipmb_host_checksum(). Note ipmb_checksum1() is an unrelated function and is
+    NOT renamed; a careless global substitution would break it silently.
+
+Nothing here touches the IPMB protocol handling, the SMBus transfer path or the
+slave callback, none of which have changed since 4.14.
+
+diff --git a/ipmb_host.c b/ipmb_host.c
+index 6242f7f..5decba3 100644
+--- a/ipmb_host.c
++++ b/ipmb_host.c
+@@ -127,7 +127,7 @@ struct ipmb_master {
+ 	struct ipmi_device_id		ipmi_id;
+ 	/* Used to register this device as a slave device */
+ 	struct i2c_client		*client;
+-	ipmi_smi_t			intf;
++	struct ipmi_smi			*intf;
+ 	spinlock_t			lock;
+ 	struct ipmb_seq_entry		seq_msg_map[IPMB_SEQ_MAX];
+ 	struct work_struct		ipmb_send_work;
+@@ -238,7 +238,7 @@ static int ipmb_send_request(struct ipmb_master *master,
+ 	return ret;
+ }
+ 
+-static int ipmb_start_processing(void *data, ipmi_smi_t intf)
++static int ipmb_start_processing(void *data, struct ipmi_smi *intf)
+ {
+ 	struct ipmb_master *master = data;
+ 
+@@ -255,7 +255,7 @@ static u8 ipmb_checksum1(u8 rs_sa, u8 netfn_rs_lun)
+ 	return -csum;
+ }
+ 
+-static u8 ipmb_checksum(u8 *data, int size, u8 start)
++static u8 ipmb_host_checksum(u8 *data, int size, u8 start)
+ {
+ 	u8 csum = start;
+ 
+@@ -503,7 +503,7 @@ static void ipmb_send_workfn(struct work_struct *work)
+ 	memcpy(ipmb_req_msg.rq.payload, smi_msg->payload,
+ 		ipmb_payload_len((size_t)msg_len));
+ 	ipmb_req_msg.rq.payload[ipmb_payload_len((size_t)msg_len)] =
+-		ipmb_checksum(buf + 2, msg_len - 2, 0);
++		ipmb_host_checksum(buf + 2, msg_len - 2, 0);
+ 
+ 	if (ipmb_send_request(master, &ipmb_req_msg) < 0) {
+ 		ipmb_free_seq(master, (GET_SEQ(ipmb_req_msg.rq.rq_seq_rq_lun)));
+@@ -550,7 +550,7 @@ static void ipmb_send_workfn(struct work_struct *work)
+ 		return;
+ 	}
+ 
+-	verify_checksum = ipmb_checksum(buf_rsp, rsp_msg_len,
++	verify_checksum = ipmb_host_checksum(buf_rsp, rsp_msg_len,
+ 				(u8)(master->client->addr << 1));
+ 
+ 	if (verify_checksum) {
+@@ -682,8 +682,7 @@ static unsigned short slave_add = 0x0;
+ module_param(slave_add, ushort, 0);
+ MODULE_PARM_DESC(slave_add, "The i2c slave address of the responding device");
+ 
+-static int ipmb_probe(struct i2c_client *client,
+-			const struct i2c_device_id *id)
++static int ipmb_probe(struct i2c_client *client)
+ {
+ 	struct ipmb_master *master;
+ 	int ret;
+@@ -721,7 +720,6 @@ static int ipmb_probe(struct i2c_client *client,
+ 		return ret;
+ 
+ 	ret = ipmi_register_smi(&ipmb_smi_handlers, master,
+-				&master->ipmi_id,
+ 				&client->dev,
+ 				(unsigned char)master->rs_sa);
+ 
+@@ -731,15 +729,13 @@ static int ipmb_probe(struct i2c_client *client,
+ 	return ret;
+ }
+ 
+-static int ipmb_remove(struct i2c_client *client)
++static void ipmb_remove(struct i2c_client *client)
+ {
+ 	struct ipmb_master *master;
+ 
+ 	master = i2c_get_clientdata(client);
+ 	ipmi_unregister_smi(master->intf);
+ 	i2c_slave_unregister(client);
+-
+-	return 0;
+ }
+ 
+ static const struct i2c_device_id ipmb_i2c_id[] = {

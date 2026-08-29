@@ -1,0 +1,123 @@
+#!/bin/bash
+# Create the UEFI boot option that lets a streamed BFB actually boot.
+#
+# THE PROBLEM THIS SOLVES
+#
+# Pushing a BFB over RShim only re-images a card if the firmware boots the
+# streamed kernel. BlueField UEFI always carries an auto-created boot option for
+# the RShim device -- and it is already first in BootOrder:
+#
+#   Option: 00. Variable: Boot0007
+#     Desc    - UEFI Non-Block Boot Device
+#     DevPath - VenHw(F019E406-8C9C-11E5-8797-001ACA00BFC4)
+#
+# but that entry names a *device* and no *file*, so there is nothing to execute.
+# UEFI moves on, finds the OS already installed on eMMC, and boots that instead.
+# The flash streams perfectly and re-images nothing. Reordering BootOrder cannot
+# help: the entry is in position 0 already, it is just empty.
+#
+# A card that accepts a re-flash carries a *complete* entry instead:
+#
+#     VenHw(F019E406-...)/File(Image)   + the kernel command line as OptionalData
+#
+# This script writes exactly that. Run it once and the card stays re-flashable.
+#
+# WHY NOT efibootmgr
+#
+# efibootmgr builds device paths from a disk and partition (-d/-p/-l), which can
+# only express HD()/File(). It has no way to emit a VenHw() node, so the load
+# option is assembled here and written straight to efivarfs.
+#
+# Layout, UEFI spec 2.10 section 3.1.3 (EFI_LOAD_OPTION):
+#     UINT32  Attributes                 LOAD_OPTION_ACTIVE
+#     UINT16  FilePathListLength         bytes of device path only
+#     CHAR16  Description[]              NUL-terminated
+#     EFI_DEVICE_PATH_PROTOCOL FilePathList[]
+#     UINT8   OptionalData[]             becomes the kernel command line
+
+set -Eeuo pipefail
+
+EFIVARS=/sys/firmware/efi/efivars
+GLOBAL_GUID=8be4df61-93ca-11d2-aa0d-00e098032b8c
+DESC="Linux from rshim"
+ARGS_FILE=/usr/lib/bf2/rshim-boot-args
+LOADER=Image
+
+die() { echo "bf2-rshim-bootentry: ERROR: $*" >&2; exit 1; }
+
+[ -d "$EFIVARS" ] || die "$EFIVARS is not mounted"
+[ -r "$ARGS_FILE" ] || die "missing ${ARGS_FILE}"
+command -v iconv >/dev/null || die "iconv is required"
+
+# NUL-terminated UTF-16LE, which is what CHAR16 strings are in this structure.
+utf16z() { printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE; printf '\000\000'; }
+# Little-endian u16 / u32 as raw bytes.
+u16() { printf "$(printf '\\%03o\\%03o' $(( $1 & 0xff )) $(( ($1 >> 8) & 0xff )))"; }
+u32() { u16 $(( $1 & 0xffff )); u16 $(( ($1 >> 16) & 0xffff )); }
+
+# VenHw(F019E406-8C9C-11E5-8797-001ACA00BFC4): Hardware(0x01)/Vendor(0x04),
+# length 20 = 4 header + 16 GUID. An EFI_GUID is mixed-endian: the first three
+# fields are little-endian, the last eight bytes are in written order.
+venhw() {
+    printf '\001\004\024\000'
+    printf '\006\344\031\360\234\214\345\021\207\227\000\032\312\000\277\304'
+}
+# File(Image): Media(0x04)/FilePath(0x04), length 4 + 2*(chars+1).
+filenode() {
+    printf '\004\004'
+    u16 $(( 4 + 2 * (${#LOADER} + 1) ))
+    utf16z "$LOADER"
+}
+endnode() { printf '\177\377\004\000'; }
+
+DP_LEN=$(( 20 + 4 + 2 * (${#LOADER} + 1) + 4 ))
+
+# Drop any entry we wrote previously, so re-running does not accumulate copies.
+# efibootmgr is fine for deleting and for reordering -- it is only *creating*
+# this device path that it cannot do.
+if command -v efibootmgr >/dev/null 2>&1; then
+    for old in $(efibootmgr 2>/dev/null \
+        | sed -n "s/^Boot\([0-9A-Fa-f]\{4\}\)\*\?[[:space:]]\{1,\}${DESC}[[:space:]]*$/\1/p"); do
+        efibootmgr -q -B -b "$old" 2>/dev/null && echo "bf2-rshim-bootentry: removed old Boot${old}"
+    done
+fi
+
+# Take the first free Boot#### slot.
+index=
+for n in $(seq 0 255); do
+    hex=$(printf 'Boot%04X' "$n")
+    if [ ! -e "${EFIVARS}/${hex}-${GLOBAL_GUID}" ]; then index=$hex; break; fi
+done
+[ -n "$index" ] || die "no free Boot#### slot"
+
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+{
+    u32 7                       # efivarfs header: NON_VOLATILE|BS|RT
+    u32 1                       # LOAD_OPTION_ACTIVE
+    u16 "$DP_LEN"
+    utf16z "$DESC"
+    venhw; filenode; endnode
+    utf16z "$(cat "$ARGS_FILE")"
+} > "$tmp"
+
+chattr -i "${EFIVARS}/${index}-${GLOBAL_GUID}" 2>/dev/null || true
+cat "$tmp" > "${EFIVARS}/${index}-${GLOBAL_GUID}" \
+    || die "could not write ${index} (is the variable store full?)"
+
+echo "bf2-rshim-bootentry: wrote ${index} -- ${DESC} -> VenHw(F019E406-...)/File(${LOADER})"
+echo "bf2-rshim-bootentry: $(wc -c < "$tmp") bytes, device path ${DP_LEN} bytes"
+
+# Put it first. The bare auto-created RShim stub sits at position 0 and boots
+# nothing, so being merely present is not enough -- ours has to be reached
+# before UEFI gives up on the RShim device and moves to eMMC.
+if command -v efibootmgr >/dev/null 2>&1; then
+    num=${index#Boot}
+    order=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p' | tr -d ' ')
+    order=$(printf '%s' "$order" | tr ',' '\n' | grep -vix "$num" | paste -sd, -)
+    if efibootmgr -q -o "${num}${order:+,${order}}" 2>/dev/null; then
+        echo "bf2-rshim-bootentry: BootOrder now ${num}${order:+,${order}}"
+    else
+        echo "bf2-rshim-bootentry: WARNING: could not update BootOrder" >&2
+    fi
+fi

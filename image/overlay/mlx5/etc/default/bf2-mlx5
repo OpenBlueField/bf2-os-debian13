@@ -1,0 +1,18 @@
+# Configuration for bf2-mlx5.service. Installed as /etc/default/bf2-mlx5.
+
+# switchdev  the DPU sits in the host's data path. The host PF representor and
+#            the uplink are joined by a Linux bridge per port, so the DPU can
+#            filter, count, mirror or route host traffic.
+#
+# legacy     escape hatch. The eSwitch does plain forwarding, the host PFs
+#            behave as ordinary NICs straight to the wire, and host networking
+#            no longer depends on this service being correct. Reach for this if
+#            a switchdev misconfiguration ever costs you the host's 25GbE.
+MODE=switchdev
+
+# PCI addresses of the two ECPFs on the Arm side.
+#PF0_BDF=0000:03:00.0
+#PF1_BDF=0000:03:00.1
+
+# How long to wait for devlink devices and representors to appear.
+#WAIT_SECONDS=30

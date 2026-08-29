@@ -1,0 +1,121 @@
+#!/bin/sh
+# Return the root filesystem to read-only.
+
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+state() {
+    if findmnt -no OPTIONS / | grep -qE '(^|,)rw(,|$)'; then echo rw; else echo ro; fi
+}
+
+# Files that were unlinked while something still had them open or mapped.
+#
+# These block the remount every bit as hard as a descriptor open for writing,
+# for a reason that is easy to miss: sb_prepare_remount_readonly() rejects the
+# remount outright while the superblock's s_remove_count is non-zero, before it
+# ever looks at writers. That counter tracks inodes whose link count reached
+# zero while still referenced. Every package upgrade unlinks the binaries and
+# libraries it replaces, so `rw` + `apt upgrade` + `ro` lands here every time.
+deleted_on_root() {
+    # -a matters: lsof ORs its selection criteria by default, so `+L1 -- /`
+    # asks for "orphaned inodes anywhere OR anything at all on /" and answers
+    # with the entire open-file table. -F is machine-readable output, which
+    # survives paths with spaces and the "(deleted)" suffix that column
+    # parsing does not.
+    lsof -w -n -a +L1 +f -F pcn -- / 2>/dev/null | awk '
+        /^p/ { pid  = substr($0, 2); next }
+        /^c/ { comm = substr($0, 2); next }
+        /^n/ { printf "%-8s %-18s %s\n", pid, comm, substr($0, 2); next }
+    '
+}
+
+# Descriptors genuinely open for writing.
+#
+# lsof finds the candidates but cannot classify them: an O_PATH descriptor
+# grants neither read nor write, yet its /proc/<pid>/fd link carries neither
+# mode bit either, so lsof gives up and prints `u` -- rendered identically to
+# O_RDWR. systemd pins /usr/lib/systemd/systemd-executor exactly that way, so
+# the naive filter accuses PID 1 on a perfectly healthy system. Take lsof's
+# list, then read the real flags out of /proc.
+writers_on_root() {
+    lsof -w -n +f -F pfa -- / 2>/dev/null | awk '
+        /^p/ { pid = substr($0, 2); next }
+        /^f/ { fd  = substr($0, 2); next }
+        /^a/ { if (fd ~ /^[0-9]+$/ && substr($0, 2) ~ /[wu]/) print pid, fd; next }
+    ' |
+    while read -r pid fd; do
+        flags=$(sed -n 's/^flags:[[:space:]]*//p' "/proc/${pid}/fdinfo/${fd}" 2>/dev/null) || continue
+        [ -n "$flags" ] || continue
+        n=$(printf '%d' "0${flags}" 2>/dev/null) || continue
+        [ $(( n & 2097152 )) -eq 0 ] || continue   # O_PATH (0o10000000): a reference, not access
+        [ $(( n & 3 )) -ne 0 ] || continue         # O_ACCMODE == O_RDONLY
+        printf '%-8s %-18s %s\n' "$pid" "$(cat "/proc/${pid}/comm" 2>/dev/null)" \
+            "$(readlink "/proc/${pid}/fd/${fd}" 2>/dev/null)"
+    done
+}
+
+if [ "$(state)" = ro ]; then
+    echo "ro: / is already read-only"
+    exit 0
+fi
+
+# Flush before flipping, or buffered writes are simply lost.
+sync
+
+if findmnt -no TARGET /boot/efi >/dev/null 2>&1; then
+    mount -o remount,ro /boot/efi 2>/dev/null || true
+fi
+
+# Keep the kernel's own message. It is the only thing that separates a busy
+# filesystem from one the driver refuses to flip for some other reason.
+if err=$(mount -o remount,ro / 2>&1); then
+    echo "ro: / is read-only again"
+    exit 0
+fi
+
+echo "ro: ERROR: could not remount / read-only" >&2
+if [ -n "$err" ]; then
+    printf '%s\n' "$err" | sed -e 's/^mount: //' -e 's/^/ro: /' >&2
+fi
+
+if ! command -v lsof >/dev/null 2>&1; then
+    echo "ro: install lsof to find out what is holding it" >&2
+    exit 1
+fi
+
+deleted=$(deleted_on_root || true)
+writers=$(writers_on_root || true)
+
+if [ -n "$deleted" ]; then
+    echo "ro:" >&2
+    echo "ro: $(printf '%s\n' "$deleted" | wc -l) open reference(s) to files on / that were unlinked while still" >&2
+    echo "ro: in use -- almost certainly a package upgrade. The kernel refuses a" >&2
+    echo "ro: read-only remount while any orphaned inode is still referenced, whatever" >&2
+    echo "ro: it was opened for. One replaced library can account for many lines." >&2
+    echo "ro:" >&2
+    printf '%s\n' "$deleted" | head -20 | sed 's/^/ro:   /' >&2
+    echo "ro:" >&2
+    echo "ro: Restarting those processes releases them, but your own login session is" >&2
+    echo "ro: usually among them -- so reboot is the reliable fix. / is mounted ro from" >&2
+    echo "ro: /etc/fstab, so it comes back read-only on its own." >&2
+fi
+
+if [ -n "$writers" ]; then
+    echo "ro:" >&2
+    echo "ro: descriptors still open for writing:" >&2
+    printf '%s\n' "$writers" | head -20 | sed 's/^/ro:   /' >&2
+fi
+
+if [ -z "$deleted" ] && [ -z "$writers" ]; then
+    MAJMIN=$(findmnt -no MAJ:MIN / 2>/dev/null || echo '?:?')
+    echo "ro:" >&2
+    echo "ro: Nothing on / is open for writing and nothing has been unlinked, so the" >&2
+    echo "ro: write reference is held some other way. Also worth checking:" >&2
+    echo "ro:   swapon --show                                  a swap file on /" >&2
+    echo "ro:   grep -l 'rw-s' /proc/[0-9]*/maps               a writable shared mapping" >&2
+    echo "ro:   grep -h ' ${MAJMIN} ' /proc/[0-9]*/mountinfo   an rw mount of the same" >&2
+    echo "ro:                                                  superblock, including one" >&2
+    echo "ro:                                                  inside a sandboxed service" >&2
+fi
+
+exit 1

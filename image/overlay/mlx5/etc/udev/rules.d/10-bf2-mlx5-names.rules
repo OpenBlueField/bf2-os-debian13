@@ -1,0 +1,16 @@
+# Name mlx5 netdevs after the port they actually are.
+#
+# The kernel's predictable names for these are accurate but unreadable:
+#   enp3s0f0np0      the port 0 uplink
+#   enp3s0f0nc1pf0   the host PF0 representor
+# The device already tells us what it is via phys_port_name -- "p0", "pf0hpf" --
+# so use that. It matches NVIDIA's own convention and the rshim/oob naming.
+#
+# This must be numbered below 80-net-setup-link.rules, which assigns the
+# predictable name only when NAME is still unset:
+#   NAME=="", ENV{ID_NET_NAME}!="", NAME="$env{ID_NET_NAME}"
+# Setting NAME here first therefore wins, and the .link files are untouched
+# because they match virtio_net and mlxbf_gige, not mlx5_core.
+
+ACTION=="add", SUBSYSTEM=="net", DRIVERS=="mlx5_core", \
+    ATTR{phys_port_name}=="?*", NAME=="", NAME="$attr{phys_port_name}"

@@ -1,0 +1,250 @@
+#!/bin/bash
+# Build the single BlueField-2 kernel and refuse to ship it if the curated
+# configuration lost anything the hardware needs.
+
+set -Eeuo pipefail
+
+SOURCE_TARBALL=/usr/src/linux-source-6.12.tar.xz
+BUILD_ROOT=/build/linux
+BUILD_DIR=/build/output
+KERNEL_OUT=/kernel-out
+CONFIG_DIR=/config
+REQUIRED="${CONFIG_DIR}/required-symbols.txt"
+REQUIRED_MLX5="${CONFIG_DIR}/required-symbols-mlx5.txt"
+MLX5="${MLX5:-1}"
+
+trap 'rc=$?; echo "ERROR: build-kernel line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+MAKE=(make -C "$BUILD_ROOT" O="$BUILD_DIR" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-)
+
+[ -s "$SOURCE_TARBALL" ] || die "missing ${SOURCE_TARBALL}"
+[ -s "$REQUIRED" ]       || die "missing ${REQUIRED}"
+
+# MLX5=1 adds its own assertions on top of the common ones.
+ASSERTIONS=("$REQUIRED")
+if [ "$MLX5" = 1 ]; then
+    [ -s "$REQUIRED_MLX5" ] || die "missing ${REQUIRED_MLX5}"
+    ASSERTIONS+=("$REQUIRED_MLX5")
+fi
+required_symbols() { grep -hE '^CONFIG_' "${ASSERTIONS[@]}"; }
+
+rm -rf "$BUILD_ROOT" "$BUILD_DIR" "$KERNEL_OUT"
+mkdir -p "$BUILD_ROOT" "$BUILD_DIR" "$KERNEL_OUT"
+
+echo "==> Extracting Debian's patched Linux 6.12 source"
+tar -xJf "$SOURCE_TARBALL" -C "$BUILD_ROOT" --strip-components=1
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+echo "==> Generating arm64 defconfig baseline"
+"${MAKE[@]}" defconfig >/dev/null
+
+FRAGMENTS=("${CONFIG_DIR}/base.config")
+if [ "$MLX5" = 1 ]; then
+    echo "==> MLX5=1: merging the ConnectX fragment"
+    FRAGMENTS+=("${CONFIG_DIR}/mlx5.config")
+else
+    echo "==> MLX5=0: building WITHOUT the ConnectX datapath" >&2
+    echo "    This card's firmware puts the eSwitch manager on the Arm side, so" >&2
+    echo "    the HOST's ConnectX ports will not finish firmware init either," >&2
+    echo "    and the DPU logs nothing about it -- the symptom is only in" >&2
+    echo "    the host's dmesg." >&2
+fi
+
+echo "==> Merging curated fragments: ${FRAGMENTS[*]}"
+# Do not silence merge_config: it reports every value the fragments could not
+# impose, which is the only way to see a disable that a `select` overrode.
+ARCH=arm64 "${BUILD_ROOT}/scripts/kconfig/merge_config.sh" \
+    -m -O "$BUILD_DIR" "${BUILD_DIR}/.config" "${FRAGMENTS[@]}"
+
+"${MAKE[@]}" olddefconfig >/dev/null
+
+# ---------------------------------------------------------------------------
+# Gate 1: does every required symbol actually exist in this kernel version?
+# Catches a typo or a symbol renamed upstream, which would otherwise surface as
+# a confusing "not selected" failure below.
+# ---------------------------------------------------------------------------
+# Check against the kernel's own Kconfig sources, not the reference config.
+# A reference config only lists symbols that were *reachable* when it was
+# generated -- disable a parent like NF_TABLES and every child vanishes from the
+# file, so an absent symbol there means "unreachable", not "does not exist".
+# The Kconfig sources are the authority.
+echo "==> Checking required symbols exist in the kernel source"
+unknown=0
+while read -r line; do
+    symbol=${line%%=*}
+    if grep -rqE "^[[:space:]]*(menu)?config[[:space:]]+${symbol#CONFIG_}[[:space:]]*$" \
+        "$BUILD_ROOT" --include='Kconfig*' 2>/dev/null; then
+        continue
+    fi
+    echo "  UNKNOWN SYMBOL: ${symbol} -- no such symbol in the Kconfig sources" >&2
+    unknown=$((unknown + 1))
+done < <(required_symbols)
+[ "$unknown" -eq 0 ] || \
+    die "${unknown} required symbol(s) do not exist in this kernel; fix required-symbols.txt"
+
+# ---------------------------------------------------------------------------
+# Gate 2: every required symbol must be set exactly as demanded. Exact matching
+# enforces =y vs =m, so a boot-critical driver silently demoted to a module is
+# a build failure rather than a bricked flash.
+# ---------------------------------------------------------------------------
+echo "==> Verifying the generated configuration"
+missing=0
+while read -r line; do
+    grep -Fqx "$line" "${BUILD_DIR}/.config" && continue
+    actual=$(grep -E "^(${line%%=*}=|# ${line%%=*} is not set)" "${BUILD_DIR}/.config" || true)
+    echo "  REQUIRED: ${line}" >&2
+    echo "  ACTUAL:   ${actual:-<unset>}" >&2
+    missing=$((missing + 1))
+done < <(required_symbols)
+[ "$missing" -eq 0 ] || die "${missing} required kernel setting(s) not satisfied"
+
+# The installer must not be able to load the physical NIC driver.
+grep -Fqx 'CONFIG_MLXBF_GIGE=m' "${BUILD_DIR}/.config" || \
+    die "MLXBF_GIGE must be a module so the installer initramfs can exclude it"
+
+if [ "$MLX5" != 1 ]; then
+    if grep -qE '^CONFIG_MLX5_CORE=(y|m)$' "${BUILD_DIR}/.config"; then
+        die "MLX5_CORE leaked into the minimal build"
+    fi
+fi
+
+# RDMA is out of scope in every variant; mlx5 must not drag the IB stack in.
+if grep -qE '^CONFIG_INFINIBAND=(y|m)$' "${BUILD_DIR}/.config"; then
+    die "CONFIG_INFINIBAND was enabled; RDMA is deliberately out of scope"
+fi
+
+# efi-pstore would put kernel crash dumps in the same UEFI variable store that
+# holds the boot options. That store is small, and BlueField UEFI has to write
+# to it on every RShim flash; once it is full the flash stops re-imaging the
+# card and silently boots the installed OS instead. A `select` re-enabling this
+# must fail the build, not be discovered on hardware.
+if grep -qE '^CONFIG_EFI_VARS_PSTORE=(y|m)$' "${BUILD_DIR}/.config"; then
+    die "CONFIG_EFI_VARS_PSTORE was enabled; crash dumps must not fill UEFI NVRAM"
+fi
+
+# ---------------------------------------------------------------------------
+# Disable audit: report which requested "is not set" lines did NOT stick.
+# A kconfig `select` from a symbol we still need can silently re-enable things,
+# and that is exactly where surprise build time hides. Informational, not fatal.
+# ---------------------------------------------------------------------------
+STUCK=0
+UNSTUCK=0
+: > /tmp/disable-audit.txt
+# A later fragment deliberately re-enabling something base.config disables is a
+# design decision, not a kconfig select fighting us -- MLX5=1 does exactly that
+# with MLX5_CORE. Collect those so the audit does not misreport them.
+INTENTIONAL=$(grep -hoE '^CONFIG_[A-Z0-9_]+=' "${FRAGMENTS[@]:1}" 2>/dev/null | tr -d '=' || true)
+while read -r symbol; do
+    if [ -n "$INTENTIONAL" ] && printf '%s\n' "$INTENTIONAL" | grep -qx "$symbol"; then
+        continue
+    fi
+    if grep -qE "^${symbol}=(y|m)$" "${BUILD_DIR}/.config"; then
+        UNSTUCK=$((UNSTUCK + 1))
+        printf '  %s -> %s\n' "$symbol" \
+            "$(grep -E "^${symbol}=" "${BUILD_DIR}/.config")" >> /tmp/disable-audit.txt
+    else
+        STUCK=$((STUCK + 1))
+    fi
+done < <(grep -oE '^# CONFIG_[A-Z0-9_]+ is not set' "${CONFIG_DIR}/base.config" \
+         | sed 's/^# //; s/ is not set$//')
+echo "==> Disable audit: ${STUCK} applied, ${UNSTUCK} overridden by dependencies"
+if [ "$UNSTUCK" -gt 0 ]; then
+    echo "    (these were re-enabled by a kconfig select; see the build report)"
+    head -20 /tmp/disable-audit.txt
+fi
+
+# Iterating on base.config should not cost a full compile. CONFIG_ONLY=1 stops
+# here and exports the resolved .config plus the audit.
+if [ "${CONFIG_ONLY:-0}" = 1 ]; then
+    mkdir -p "$KERNEL_OUT"
+    cp "${BUILD_DIR}/.config" "${KERNEL_OUT}/config"
+    cp /tmp/disable-audit.txt "${KERNEL_OUT}/disable-audit.txt" 2>/dev/null ||         : > "${KERNEL_OUT}/disable-audit.txt"
+    {
+        echo "CONFIG_ONLY build (no compile)"
+        echo "Set symbols (=y):      $(grep -c '=y$' "${BUILD_DIR}/.config")"
+        echo "Set symbols (=m):      $(grep -c '=m$' "${BUILD_DIR}/.config")"
+        echo "Disables applied:      ${STUCK}"
+        echo "Disables overridden:   ${UNSTUCK}"
+    } > "${KERNEL_OUT}/kernel-build.txt"
+    cp "${KERNEL_OUT}/kernel-build.txt" /kernel-build.txt
+    echo "==> CONFIG_ONLY: configuration exported, skipping compile"
+    exit 0
+fi
+
+"${MAKE[@]}" -s syncconfig
+KERNEL_RELEASE=$("${MAKE[@]}" -s kernelrelease)
+[ -n "$KERNEL_RELEASE" ] || die "kernelrelease was empty"
+
+# ---------------------------------------------------------------------------
+# Compile
+# ---------------------------------------------------------------------------
+JOBS=${KERNEL_BUILD_JOBS:-0}
+if [ -z "$JOBS" ] || [ "$JOBS" = 0 ]; then JOBS=$(nproc); fi
+case "$JOBS" in *[!0-9]*|"") die "KERNEL_BUILD_JOBS must be a positive integer" ;; esac
+[ "$JOBS" -gt 0 ] || die "KERNEL_BUILD_JOBS must be greater than zero"
+
+echo "==> Cross-compiling ${KERNEL_RELEASE} with ${JOBS} jobs"
+BUILD_START=$(date +%s)
+"${MAKE[@]}" \
+    CC="ccache aarch64-linux-gnu-gcc" \
+    HOSTCC="ccache gcc" \
+    HOSTCXX="ccache g++" \
+    -j"$JOBS" \
+    Image modules
+BUILD_SECONDS=$(( $(date +%s) - BUILD_START ))
+
+echo "==> Installing the kernel tree"
+"${MAKE[@]}" INSTALL_MOD_PATH="$KERNEL_OUT" modules_install >/dev/null
+
+install -D -m 0644 "${BUILD_DIR}/arch/arm64/boot/Image" \
+    "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}"
+install -D -m 0644 "${BUILD_DIR}/.config" \
+    "${KERNEL_OUT}/boot/config-${KERNEL_RELEASE}"
+install -D -m 0644 "${BUILD_DIR}/System.map" \
+    "${KERNEL_OUT}/boot/System.map-${KERNEL_RELEASE}"
+
+rm -f "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/build" \
+      "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/source"
+depmod -b "$KERNEL_OUT" -F "${KERNEL_OUT}/boot/System.map-${KERNEL_RELEASE}" \
+    "$KERNEL_RELEASE"
+
+test -s "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}"
+test -s "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/modules.builtin"
+test -s "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/kernel/drivers/net/ethernet/mellanox/mlxbf_gige/mlxbf_gige.ko" \
+    || die "mlxbf_gige.ko was not built"
+
+# ---------------------------------------------------------------------------
+# Build report -- so the cost of this configuration is measured, not assumed
+# ---------------------------------------------------------------------------
+BUILTIN=$(grep -c '\.ko$' "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/modules.builtin" || echo 0)
+MODULES=$(find "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}" -name '*.ko' | wc -l)
+IMAGE_BYTES=$(stat -c %s "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}")
+
+{
+    echo "Kernel release:        ${KERNEL_RELEASE}"
+    echo "Debian source package: ${KERNEL_SOURCE_VERSION:-unknown}"
+    echo "MLX5 fragment:         ${MLX5}"
+    echo "Build jobs:            ${JOBS}"
+    echo "Compile wall clock:    ${BUILD_SECONDS}s"
+    echo "Image size:            ${IMAGE_BYTES} bytes"
+    echo "Built-in objects:      ${BUILTIN}"
+    echo "Loadable modules:      ${MODULES}"
+    echo "Set symbols (=y):      $(grep -c '=y$' "${BUILD_DIR}/.config")"
+    echo "Set symbols (=m):      $(grep -c '=m$' "${BUILD_DIR}/.config")"
+    echo "Disables applied:      ${STUCK}"
+    echo "Disables overridden:   ${UNSTUCK}"
+    if [ "${UNSTUCK}" -gt 0 ]; then
+        echo "-- disables overridden by a kconfig select --"
+        cat /tmp/disable-audit.txt
+    fi
+} > /kernel-build.txt
+cat /kernel-build.txt
+
+mkdir -p "${KERNEL_OUT}/usr/share/bf2-kernel"
+cp /kernel-build.txt "${KERNEL_OUT}/usr/share/bf2-kernel/build-info.txt"
+
+echo "==> Kernel complete: ${KERNEL_RELEASE}"

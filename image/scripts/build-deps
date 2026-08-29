@@ -1,0 +1,84 @@
+#!/bin/bash
+# Build the out-of-tree modules under deps/ against the kernel just configured
+# by build-kernel, and install them where depmod will find them.
+#
+# Runs in the kernel-builder stage on purpose: that is the only place the
+# configured kernel tree exists, and exporting a multi-gigabyte build tree to
+# another stage just to compile 800 lines would be absurd.
+#
+# Every dependency here is a pinned upstream commit plus our patches -- see
+# deps/README.md for the rules and why nothing is vendored.
+
+set -Eeuo pipefail
+
+DEPS_DIR=/deps
+BUILD_DIR=/build/output
+KERNEL_OUT=/kernel-out
+WORK=/build/deps
+
+trap 'rc=$?; echo "ERROR: build-deps line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+[ -d "$DEPS_DIR" ] || { echo "==> No deps/ directory; nothing to build"; exit 0; }
+[ -d "$BUILD_DIR" ] || die "missing kernel build tree ${BUILD_DIR}"
+
+KERNEL_RELEASE=$(make -s -C "$BUILD_DIR" kernelrelease 2>/dev/null) \
+    || die "could not read kernelrelease from ${BUILD_DIR}"
+EXTRA="${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/extra"
+mkdir -p "$EXTRA" "$WORK"
+
+built_any=0
+for dep in "$DEPS_DIR"/*/; do
+    name=$(basename "$dep")
+    [ -f "${dep}MANIFEST" ] || { echo "==> Skipping ${name}: no MANIFEST"; continue; }
+
+    URL= COMMIT= LICENCE= MODULES=
+    # shellcheck disable=SC1090
+    . "${dep}MANIFEST"
+    [ -n "$URL" ]     || die "${name}: MANIFEST has no URL"
+    [ -n "$COMMIT" ]  || die "${name}: MANIFEST has no COMMIT (deps/README.md rule 1)"
+    [ -n "$LICENCE" ] || die "${name}: MANIFEST has no LICENCE (deps/README.md rule 2)"
+    [ -n "$MODULES" ] || die "${name}: MANIFEST has no MODULES (deps/README.md rule 4)"
+
+    echo "==> ${name}: ${URL} @ ${COMMIT} (${LICENCE})"
+    src="${WORK}/${name}"
+    rm -rf "$src"
+
+    # Fetch exactly the pinned commit; no history, no branch tracking.
+    git init -q "$src"
+    git -C "$src" remote add origin "$URL"
+    git -C "$src" fetch -q --depth 1 origin "$COMMIT" \
+        || die "${name}: could not fetch ${COMMIT} from ${URL}"
+    git -C "$src" checkout -q FETCH_HEAD
+    [ "$(git -C "$src" rev-parse HEAD)" = "$COMMIT" ] \
+        || die "${name}: checked-out commit is not ${COMMIT}"
+
+    if [ -d "${dep}patches" ]; then
+        for patch in "${dep}patches"/*.patch; do
+            [ -e "$patch" ] || continue
+            echo "    applying $(basename "$patch")"
+            git -C "$src" apply --verbose "$patch" \
+                || die "${name}: $(basename "$patch") did not apply -- upstream moved, or the kernel did"
+        done
+    fi
+
+    make -C "$BUILD_DIR" \
+        ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+        M="$src" modules
+
+    # deps/README.md rule 4: a dependency that quietly builds nothing is worse
+    # than one that fails, because the feature just is not there at runtime.
+    for mod in $MODULES; do
+        [ -s "${src}/${mod}.ko" ] || die "${name}: ${mod}.ko was not produced"
+        install -D -m 0644 "${src}/${mod}.ko" "${EXTRA}/${mod}.ko"
+        echo "    installed ${mod}.ko -> lib/modules/${KERNEL_RELEASE}/extra/"
+    done
+    built_any=1
+done
+
+[ "$built_any" = 1 ] || { echo "==> deps/ contained nothing to build"; exit 0; }
+
+# build-kernel already ran depmod; redo it so the new modules are resolvable.
+depmod -b "$KERNEL_OUT" -F "${KERNEL_OUT}/boot/System.map-${KERNEL_RELEASE}" \
+    "$KERNEL_RELEASE"
+echo "==> deps complete; depmod refreshed for ${KERNEL_RELEASE}"

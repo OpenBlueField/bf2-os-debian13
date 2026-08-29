@@ -1,0 +1,53 @@
+# Packages installed into the DPU root filesystem, with --no-install-recommends.
+# Comments and blank lines are ignored by configure-rootfs.
+#
+# The goal is a stock Debian 13 minbase plus only what is needed to boot from
+# eMMC, bring up the two links, and let someone log in.
+
+ca-certificates
+systemd-sysv
+systemd-resolved
+udev
+kmod
+util-linux
+iproute2
+iputils-ping
+ethtool
+lsof
+pciutils
+
+# Firewalling and NAT. Needs CONFIG_NF_TABLES in the kernel -- Debian's
+# `iptables` command is itself an nft wrapper, so without it even legacy-looking
+# commands fail with "Unable to initialize Netlink socket".
+nftables
+openssh-server
+
+# Talks to the card's own BMC over I2C. See the ipmi files in the overlay and the
+# BMC-access block in image/kernel/base.config for the transport.
+ipmitool
+tar
+xz-utils
+zstd
+
+# --- used by the installer running from the initramfs ---
+busybox
+e2fsprogs
+dosfstools
+fdisk
+initramfs-tools
+
+# --- arm64 UEFI boot path ---
+# Debian splits GRUB across three packages and --no-install-recommends means
+# none of them pulls the others in. grub-efi-arm64-bin has the EFI modules,
+# grub-common has grub-mkconfig, grub2-common has grub-install.
+grub-efi-arm64-bin
+grub-common
+grub2-common
+efibootmgr
+
+# --- Utilities ---
+nano
+htop
+fastfetch
+curl
+wget

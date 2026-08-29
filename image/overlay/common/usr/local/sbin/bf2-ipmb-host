@@ -1,0 +1,131 @@
+#!/bin/bash
+# Bring up in-band IPMI to the card's own BMC, giving ipmitool a /dev/ipmi0.
+#
+# Why this is not just a modules-load.d line: ipmb_host cannot autoload. There
+# is no modalias for it -- it needs an I2C client created by hand at a specific
+# address, and it needs to know the BMC's address before probe runs.
+#
+# Sequence, from upstream's load_bf2bmc_ipmb_centos.sh:
+#
+#     modprobe ipmb_host slave_add=0x10          # 0x10 = the BMC
+#     echo ipmb-host 0x1030 > .../new_device     # 0x1000|0x30 = us, as a slave
+#
+# 0x1000 is I2C_CLIENT_SLAVE. Without it the client registers as an ordinary
+# master and i2c_slave_register() in probe warns about address collisions --
+# the BMC's replies arrive as writes to our address, so we must be a slave.
+#
+# Upstream hardcodes i2c-2 because that is where the BMC sits on their board.
+# On this card it is i2c-1, so the bus is found by walking back to the BlueField
+# SMBus controller instead of assuming a number.
+#
+# ⚠️ ipmb_host and ipmb_dev_int are mutually exclusive -- one sends to the BMC,
+# the other receives from it, and they fight over the same slave address. Only
+# the host side is set up here.
+
+set -Eeuo pipefail
+
+BMC_ADDR=0x10
+HOST_ADDR=0x30
+# How long to keep retrying the BMC handshake, and how long to wait between
+# tries. On a COLD boot the BMC boots alongside the DPU and is not answering
+# IPMB yet when we first probe; on a warm reboot it is already up and the very
+# first try succeeds. See the retry loop below.
+HANDSHAKE_TIMEOUT=180
+RETRY_INTERVAL=5
+[ -r /etc/default/bf2-ipmb ] && . /etc/default/bf2-ipmb
+
+log() { echo "bf2-ipmb-host: $*"; }
+die() { echo "bf2-ipmb-host: ERROR: $*" >&2; exit 1; }
+
+# The SMBus controller behind ACPI MLNXBF23. Matching on the parent platform
+# device rather than a bus number, which is board-specific.
+bus=
+for a in /sys/bus/i2c/devices/i2c-*; do
+    [ -e "$a" ] || continue
+    case "$(readlink -f "$a")" in
+        */platform/MLNXBF*) bus="$a"; break ;;
+    esac
+done
+[ -n "$bus" ] || die "no BlueField SMBus adapter found -- is i2c-mlxbf loaded?"
+log "using $(basename "$bus") ($(cat "$bus/name" 2>/dev/null))"
+
+modprobe ipmi_msghandler
+modprobe ipmi_devintf
+modprobe ipmb_host "slave_add=${BMC_ADDR}" || die "ipmb_host would not load"
+
+# Idempotent: the client survives a restart of this unit, and re-adding it
+# fails with EBUSY.
+#
+# Clients live beside the adapter in /sys/bus/i2c/devices, as <bus>-<addr>, not
+# underneath it. ⚠️ <addr> is the address as REGISTERED, i.e. with the
+# I2C_CLIENT_SLAVE bit still set -- the node is `1-1030`, not `1-0030`, even
+# though the driver prints "at 0x30". Deriving the path from HOST_ADDR alone
+# names a node that never exists, so this check never fires and every restart
+# dies on EBUSY from new_device.
+slave_addr=$(( 0x1000 | HOST_ADDR ))
+client="/sys/bus/i2c/devices/$(basename "$bus" | sed 's/i2c-//')-$(printf '%04x' "$slave_addr")"
+
+if [ -e "$client" ]; then
+    log "client already present at $(basename "$client")"
+elif printf 'ipmb-host 0x%x\n' "$slave_addr" > "${bus}/new_device" 2>/dev/null; then
+    log "instantiated ipmb-host at ${HOST_ADDR} (BMC ${BMC_ADDR}) as $(basename "$client")"
+else
+    # Belt and braces: a write error is only fatal if the client really is absent.
+    [ -e "$client" ] || die "could not instantiate ipmb-host at ${HOST_ADDR}"
+    log "client already present at $(basename "$client")"
+fi
+
+# The driver only registers an IPMI interface after a successful handshake with
+# the BMC, so a bound driver plus /dev/ipmi0 is the real success signal -- not
+# modprobe returning 0.
+#
+# ⚠️ Probe runs ONCE, when the client is bound, and it is not retried by the
+# kernel. Its handshake is a synchronous Get Device ID; if the BMC does not
+# answer, ipmi_register_smi() fails and the whole probe fails for good:
+#
+#     ipmb-host 1-1030: IPMI message handler: device id fetch failed: 0xc3
+#     ipmb-host 1-1030: IPMI message handler: Unable to get the device id: -5
+#     ipmb-host 1-1030: probe with driver ipmb-host failed with error -5
+#
+# 0xc3 is the IPMI "timeout while processing command, response unavailable"
+# completion code, synthesised by the message handler when nothing comes back.
+# That is what a COLD boot looks like: the BMC is still starting and is minutes
+# away from serving IPMB, while the DPU is already in userspace. Waiting longer
+# for /dev/ipmi0 cannot help -- the single probe has already failed. The device
+# has to be bound again, which is what this loop does.
+#
+# Re-binding is safe rather than leaky: on the ipmi_register_smi() failure path
+# the driver calls i2c_slave_unregister() itself, and its state is devm_-managed
+# (ipmb_host.c:718-731), so a failed probe leaves nothing behind.
+bind=/sys/bus/i2c/drivers/ipmb-host/bind
+dev=$(basename "$client")
+
+deadline=$(( $(date +%s) + HANDSHAKE_TIMEOUT ))
+tries=0
+announced=0
+while :; do
+    if [ -e "${client}/driver" ] && [ -e /dev/ipmi0 ]; then
+        log "/dev/ipmi0 is up after ${tries} attempt(s); try: ipmitool mc info"
+        exit 0
+    fi
+
+    now=$(date +%s)
+    [ "$now" -lt "$deadline" ] || break
+
+    # Say something once, so a slow cold boot reads as "waiting" in the journal
+    # rather than as a hang.
+    if [ "$announced" = 0 ]; then
+        log "BMC has not answered yet; retrying for up to ${HANDSHAKE_TIMEOUT}s (cold boot?)"
+        announced=1
+    fi
+
+    sleep "$RETRY_INTERVAL"
+    tries=$(( tries + 1 ))
+    # Probe only runs on a bind, so re-arm it. EBUSY here just means something
+    # bound it between the check and now, which the next iteration will see.
+    printf '%s\n' "$dev" > "$bind" 2>/dev/null || true
+done
+
+die "no /dev/ipmi0 after ${HANDSHAKE_TIMEOUT}s and ${tries} attempt(s) -- the BMC
+       handshake did not complete (dmesg | grep ipmb). A cold-booted BMC can take
+       minutes; raise HANDSHAKE_TIMEOUT in /etc/default/bf2-ipmb if that is the case."

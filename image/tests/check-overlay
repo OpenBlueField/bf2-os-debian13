@@ -1,0 +1,64 @@
+#!/bin/sh
+# Assert every file in the overlay reached the rootfs, byte for byte.
+#
+# image/overlay/ mirrors the target filesystem, so a contributor adds a file by
+# dropping it at the path it should occupy. The failure mode of that convenience
+# is a typo in the path: the build succeeds, the file simply is not there, and
+# the first sign is a unit that never starts on a card.
+#
+# This compares content and mode, not just presence. Mode matters because git
+# records only the executable bit and configure-rootfs normalises the rest --
+# if that normalisation regresses, a script arrives non-executable and the unit
+# that calls it fails at runtime rather than at build time.
+#
+#   check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5]
+set -eu
+
+overlay="${1:?usage: check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5]}"
+tarball="${2:?usage: check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5]}"
+mlx5="${3:-1}"
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+[ -d "$overlay" ] || die "$overlay is not a directory"
+[ -s "$tarball" ] || die "$tarball is missing or empty"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+
+sets="common"
+[ "$mlx5" = 1 ] && sets="common mlx5"
+
+# One pass over the archive: extracting 11k entries to compare 23 files would be
+# wasteful, so collect the paths first and extract only those.
+: > "$work/wanted"
+for d in $sets; do
+    ( cd "$overlay/$d" && find . -type f -print ) | sed 's|^\./||' >> "$work/wanted"
+done
+n=$(wc -l < "$work/wanted")
+echo "==> $n overlay files across: $sets"
+
+mkdir -p "$work/x"
+# shellcheck disable=SC2046
+tar -C "$work/x" -xf "$tarball" $(sed 's|^|./|' "$work/wanted" | tr '\n' ' ') 2>/dev/null \
+    || die "one or more overlay paths are absent from the rootfs; see below
+$(while read -r rel; do
+      tar -tf "$tarball" "./$rel" >/dev/null 2>&1 || echo "       missing: /$rel"
+  done < "$work/wanted")"
+
+fail=0
+while read -r rel; do
+    for d in $sets; do
+        [ -f "$overlay/$d/$rel" ] || continue
+        src="$overlay/$d/$rel"
+    done
+    got="$work/x/$rel"
+    [ -f "$got" ] || { echo "  FAIL: /$rel is not in the rootfs" >&2; fail=1; continue; }
+    cmp -s "$src" "$got" || { echo "  FAIL: /$rel differs from the overlay source" >&2; fail=1; }
+    if [ -x "$src" ]; then want=755; else want=644; fi
+    have=$(stat -c %a "$got")
+    [ "$have" = "$want" ] || { echo "  FAIL: /$rel is mode $have, expected $want" >&2; fail=1; }
+done < "$work/wanted"
+
+[ "$fail" = 0 ] || die "the overlay did not land intact"
+echo "  ok  all $n files present, byte-identical, with the expected mode"
+echo "overlay: OK"

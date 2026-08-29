@@ -1,0 +1,55 @@
+#!/bin/bash
+# Create the Debian 13 arm64 base system. Split from configure-rootfs so the
+# expensive debootstrap+apt layer stays cached across configuration changes.
+
+set -Eeuo pipefail
+
+ROOTFS=/work/rootfs
+PACKAGES=/src/packages.txt
+
+trap 'rc=$?; echo "ERROR: bootstrap-rootfs line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
+
+[ -s "$PACKAGES" ] || { echo "ERROR: missing ${PACKAGES}" >&2; exit 1; }
+mkdir -p /work
+
+echo "==> Bootstrapping Debian 13 (trixie) arm64"
+debootstrap --arch=arm64 --variant=minbase trixie "$ROOTFS" http://deb.debian.org/debian
+
+cat > "${ROOTFS}/etc/apt/sources.list" <<'EOF'
+deb http://deb.debian.org/debian trixie main
+deb http://deb.debian.org/debian trixie-updates main
+deb http://deb.debian.org/debian-security trixie-security main
+EOF
+
+cat > "${ROOTFS}/etc/apt/apt.conf.d/80-bf2-build" <<'EOF'
+Acquire::Retries "10";
+Acquire::ForceIPv4 "true";
+Acquire::http::Timeout "30";
+APT::Install-Recommends "false";
+APT::Install-Suggests "false";
+EOF
+
+# Keep maintainer scripts from trying to start services inside the builder.
+cat > "${ROOTFS}/usr/sbin/policy-rc.d" <<'EOF'
+#!/bin/sh
+exit 101
+EOF
+chmod 0755 "${ROOTFS}/usr/sbin/policy-rc.d"
+
+cp -L /etc/resolv.conf "${ROOTFS}/etc/resolv.conf"
+
+mapfile -t PKGS < <(grep -vE '^\s*#|^\s*$' "$PACKAGES")
+echo "==> Installing ${#PKGS[@]} packages"
+chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get update
+chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive \
+    apt-get install -y --no-install-recommends "${PKGS[@]}"
+
+# All three GRUB pieces must really be there; --no-install-recommends makes this
+# easy to get wrong and the failure only shows up during installation.
+for binary in /usr/sbin/grub-install /usr/sbin/grub-mkconfig; do
+    [ -x "${ROOTFS}${binary}" ] || { echo "ERROR: missing ${binary}" >&2; exit 1; }
+done
+[ -d "${ROOTFS}/usr/lib/grub/arm64-efi" ] || \
+    { echo "ERROR: missing arm64-efi GRUB modules" >&2; exit 1; }
+
+echo "==> Debian base system complete"

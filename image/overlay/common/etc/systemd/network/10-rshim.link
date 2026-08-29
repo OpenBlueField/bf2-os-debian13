@@ -1,0 +1,17 @@
+# Name the RShim/TMFIFO interface "rshim".
+#
+# Matched by driver, not by the kernel's eth0: without NVIDIA's udev rules this
+# device comes up as a bare eth0, which is indistinguishable by name from a
+# physical port and shifts around as devices appear.
+#
+# AlternativeNamesPolicy keeps the names udev would otherwise have chosen
+# available as altnames, so the old name still resolves after the rename.
+# NOTE: this directive takes a SPACE-separated list. A comma-separated value
+# parses as invalid and is silently ignored apart from one log line.
+
+[Match]
+Driver=virtio_net
+
+[Link]
+Name=rshim
+AlternativeNamesPolicy=database onboard slot path mac

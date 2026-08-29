@@ -1,0 +1,1 @@
+console=ttyAMA1 console=hvc0 console=ttyAMA0 earlycon=pl011,0x01000000 earlycon=pl011,0x01800000 initrd=initramfs boot=local root=/dev/ram0 rw

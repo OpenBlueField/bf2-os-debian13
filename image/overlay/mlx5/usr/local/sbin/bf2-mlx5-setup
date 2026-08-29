@@ -1,0 +1,196 @@
+#!/bin/sh
+# Establish the ConnectX eSwitch topology on the BlueField-2 Arm side.
+#
+# This card's firmware sets INTERNAL_CPU_ESWITCH_MANAGER=ECPF, meaning the Arm
+# side owns the eSwitch. Nothing here is cosmetic: until mlx5_core is loaded and
+# the eSwitch is up, the HOST's ConnectX PFs cannot finish firmware init at all.
+#
+# Scope is deliberately hardware topology only -- eSwitch mode, representors and
+# bridges. Addresses stay with systemd-networkd. Keeping that split is what stops
+# a script like this turning into a second, competing network manager.
+
+set -eu
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# Defaults, overridable from /etc/default/bf2-mlx5.
+MODE=switchdev
+PF0_BDF=0000:03:00.0
+PF1_BDF=0000:03:00.1
+WAIT_SECONDS=30
+
+# shellcheck disable=SC1091
+[ -r /etc/default/bf2-mlx5 ] && . /etc/default/bf2-mlx5
+
+log() { echo "bf2-mlx5: $*" >&2; }
+die() { echo "bf2-mlx5: ERROR: $*" >&2; exit 1; }
+
+case "$WAIT_SECONDS" in
+    *[!0-9]*|"") die "WAIT_SECONDS must be a positive integer" ;;
+esac
+[ "$WAIT_SECONDS" -gt 0 ] || die "WAIT_SECONDS must be greater than zero"
+
+case "$MODE" in
+    switchdev|legacy) ;;
+    *) die "MODE must be 'switchdev' or 'legacy', not '${MODE}'" ;;
+esac
+
+for tool in devlink ip modprobe udevadm; do
+    command -v "$tool" >/dev/null 2>&1 || die "${tool} is not installed"
+done
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+wait_for_devlink_device() {
+    remaining=$WAIT_SECONDS
+    while [ "$remaining" -gt 0 ]; do
+        devlink dev show "pci/$1" >/dev/null 2>&1 && return 0
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+    return 1
+}
+
+eswitch_mode() {
+    devlink dev eswitch show "pci/$1" 2>/dev/null |
+        sed -n 's/.* mode \([^ ]*\).*/\1/p'
+}
+
+# Look devices up by phys_port_name, never by netdev name. The udev rule that
+# renames these to p0/pf0hpf is a convenience; the topology must not depend on
+# it having worked.
+netdev_by_phys_port_name() {
+    for path in /sys/class/net/*/phys_port_name; do
+        [ -e "$path" ] || continue
+        [ "$(cat "$path" 2>/dev/null || true)" = "$1" ] || continue
+        basename "$(dirname "$path")"
+        return 0
+    done
+    return 1
+}
+
+# Accepts several candidate phys_port_name values and returns the first netdev
+# that matches any of them.
+wait_for_phys_port_name() {
+    remaining=$WAIT_SECONDS
+    while [ "$remaining" -gt 0 ]; do
+        for candidate in "$@"; do
+            if name=$(netdev_by_phys_port_name "$candidate"); then
+                printf '%s\n' "$name"
+                return 0
+            fi
+        done
+        sleep 1
+        remaining=$((remaining - 1))
+    done
+    return 1
+}
+
+ensure_mode() {
+    device=$1
+    wanted=$2
+    current=$(eswitch_mode "$device")
+
+    [ -n "$current" ] || die "cannot read the eSwitch mode of pci/${device}"
+
+    if [ "$current" = "$wanted" ]; then
+        log "pci/${device} is already in ${wanted} mode"
+        return 1
+    fi
+
+    # Changing the mode tears down and recreates every netdev on the device, so
+    # only ever do it when the mode actually differs.
+    log "switching pci/${device} from ${current} to ${wanted}"
+    devlink dev eswitch set "pci/${device}" mode "$wanted" ||
+        die "failed to put pci/${device} into ${wanted} mode"
+    return 0
+}
+
+ensure_bridge() {
+    bridge=$1
+    shift
+
+    if [ ! -e "/sys/class/net/${bridge}" ]; then
+        log "creating bridge ${bridge}"
+        ip link add name "$bridge" type bridge
+    fi
+    [ -d "/sys/class/net/${bridge}/bridge" ] ||
+        die "${bridge} exists but is not a Linux bridge"
+
+    # Turn IGMP/MLD snooping off.
+    #
+    # BlueField-2 firmware (24.49.1014) cannot offload multicast: mlx5 logs
+    #   E-Switch: Can't create MLD flow group due to missing hardware ICMPv6
+    #             parsing support
+    #   E-Switch: Failed to enable multicast (err=-19)
+    # every time a port is enslaved. Measured on this hardware: enslaving with
+    # snooping on produces 4 such messages per bridge, with it off, zero.
+    #
+    # Nothing is lost that matters here. Snooping only limits which ports see
+    # multicast, and these bridges have two ports; without it multicast simply
+    # floods to both. Unicast forwarding stays HARDWARE offloaded either way --
+    # verified by "extern_learn offload" FDB entries with snooping disabled.
+    ip link set "$bridge" type bridge mcast_snooping 0 2>/dev/null ||
+        log "could not disable multicast snooping on ${bridge}"
+
+    for member in "$@"; do
+        [ -e "/sys/class/net/${member}" ] || die "bridge member ${member} is missing"
+        # Re-enslaving an already-enslaved port is a no-op, so this stays idempotent.
+        ip link set "$member" master "$bridge"
+        ip link set "$member" up
+    done
+    ip link set "$bridge" up
+}
+
+# Wire one physical port: uplink + host PF representor into a bridge.
+configure_port() {
+    portnum=$1
+    bridge="br-p${portnum}"
+
+    # The host PF representor's phys_port_name is "c1pf0" on this hardware --
+    # controller 1 (the host side), PF 0. "pf0hpf" is NVIDIA's *udev* name for
+    # the same thing, not the kernel's, so accept both: this hardware reports
+    # c1pf0, other firmware or kernels may report pf0hpf.
+    uplink=$(wait_for_phys_port_name "p${portnum}") ||
+        die "no netdev with phys_port_name p${portnum} appeared"
+    hostrep=$(wait_for_phys_port_name "c1pf${portnum}" "pf${portnum}hpf") ||
+        die "no host PF representor (c1pf${portnum} or pf${portnum}hpf) appeared; is the eSwitch in switchdev mode?"
+
+    log "port ${portnum}: uplink=${uplink} host-representor=${hostrep} bridge=${bridge}"
+    ensure_bridge "$bridge" "$uplink" "$hostrep"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+modprobe mlx5_core || die "could not load mlx5_core"
+modprobe bridge || true
+udevadm settle --timeout="$WAIT_SECONDS" || true
+
+for bdf in "$PF0_BDF" "$PF1_BDF"; do
+    wait_for_devlink_device "$bdf" ||
+        die "pci/${bdf} never registered with devlink; mlx5_core may have failed to probe"
+done
+
+changed=0
+for bdf in "$PF0_BDF" "$PF1_BDF"; do
+    ensure_mode "$bdf" "$MODE" && changed=1
+done
+
+if [ "$MODE" = legacy ]; then
+    # Escape hatch: the host PFs behave as ordinary NICs straight to the wire and
+    # nothing here needs to be right for host networking to work.
+    log "MODE=legacy; leaving representors and bridges alone"
+    exit 0
+fi
+
+# The mode change destroys and recreates netdevs; give udev a moment to catch up.
+[ "$changed" -eq 1 ] && udevadm settle --timeout="$WAIT_SECONDS" || true
+
+configure_port 0
+configure_port 1
+
+log "switchdev topology ready"

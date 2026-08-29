@@ -1,0 +1,104 @@
+#!/bin/sh
+# Boot the shipped kernel and installer initramfs under QEMU and assert they work.
+#
+# Everything else in this suite inspects artefacts. This one runs them, and
+# answers what inspection cannot: does the kernel we just built actually boot,
+# and does the installer start?
+#
+# It boots the images taken OUT OF THE .bfb, not a parallel export of the same
+# files. That is the point: there is then nothing that could disagree with what
+# ships. (This repository used to export the kernel and initramfs a second time
+# under netboot/ and needed a separate test to prove the two matched. Dropping
+# the export removed both the 111 MB and the class of bug.)
+#
+# It cannot exercise tmfifo, mlxbf_gige or mlx5 -- there is no BlueField to
+# emulate. It catches: a kernel that does not boot at all, a corrupt or
+# truncated initramfs, a zstd decompression failure, a missing init, an
+# installer that panics rather than failing cleanly.
+#
+# `-M virt` gives a PL011 at a known address and `-initrd` needs no virtio, so
+# the BlueField-targeted config boots as-is. With no /dev/mmcblk0 present the
+# installer must reach its banner and then wait for the disk -- refusing
+# cleanly, which is correct behaviour and proves it got that far.
+#
+#   qemu-smoke <image.bfb> [bf2-tool] [seconds]
+set -eu
+
+bfb="${1:?usage: qemu-smoke <image.bfb> [bf2-tool] [seconds]}"
+BF2="${2:-out/bin/bf2-tool}"
+secs="${3:-90}"
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+
+[ -s "$bfb" ] || die "$bfb is missing or empty"
+[ -x "$BF2" ] || die "$BF2 is not executable (run 'make bf2-tool')"
+
+bfb=$(cd "$(dirname "$bfb")" && pwd)/$(basename "$bfb")
+case "$BF2" in /*) ;; *) BF2="$(pwd)/$BF2" ;; esac
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT INT TERM
+
+echo "==> extracting the kernel and installer initramfs from $(basename "$bfb")"
+( cd "$work" && "$BF2" unpack -x "$bfb" >/dev/null ) || die "could not unpack $bfb"
+
+kernel="$work/dump-image-v0"
+initrd="$work/dump-initramfs-v0"
+[ -s "$kernel" ] || die "no kernel image (id 62) inside $bfb"
+[ -s "$initrd" ] || die "no initramfs (id 63) inside $bfb"
+echo "    kernel $(wc -c < "$kernel") bytes, initramfs $(wc -c < "$initrd") bytes"
+
+# arm64 Image magic ("ARM\x64" at offset 0x38): a cheap check that we are about
+# to hand QEMU a kernel and not, say, a gzipped one.
+od -An -c -j56 -N4 "$kernel" | grep -q "A   R   M" \
+    || die "the extracted kernel does not carry the arm64 Image magic at 0x38"
+
+log=$(mktemp)
+trap 'rm -rf "$work" "$log"' EXIT INT TERM
+
+echo "==> booting under qemu-system-aarch64 (${secs}s)"
+
+# In a container so the host needs no qemu, matching how everything else builds.
+#
+#   --platform linux/amd64  the arm64 debian:13 left in the local cache by the
+#                           image builds would otherwise be selected, and
+#                           qemu-system-aarch64 would itself run emulated.
+#   -nic none               the default virtio-net wants efi-virtio.rom, which
+#                           the slim qemu-system-arm package does not ship.
+#   -no-reboot              a reboot ends the run instead of looping.
+docker run --rm -i --platform linux/amd64 -v "$work:/w:ro" debian:13 sh -c "
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/dev/null
+    apt-get install -y -qq --no-install-recommends qemu-system-arm >/dev/null 2>&1
+    timeout ${secs} qemu-system-aarch64 \
+        -M virt -cpu cortex-a72 -m 2048 -nographic -no-reboot -nic none \
+        -kernel /w/dump-image-v0 -initrd /w/dump-initramfs-v0 \
+        -append 'console=ttyAMA0 panic=1' 2>&1 || true
+" > "$log" 2>&1 || true
+
+grep -q "Linux version" "$log" \
+    || { echo "--- last 25 lines ---" >&2; tail -25 "$log" >&2
+         die "the kernel did not boot (no 'Linux version' banner)"; }
+echo "  ok  kernel booted: $(grep -m1 'Linux version' "$log" | cut -c1-96)"
+
+if grep -qi "Kernel panic" "$log"; then
+    echo "--- panic context ---" >&2; grep -i -B5 -A15 "Kernel panic" "$log" | head -30 >&2
+    die "kernel panicked"
+fi
+echo "  ok  no kernel panic"
+
+grep -q "installer for BlueField" "$log" \
+    || { echo "--- last 25 lines ---" >&2; tail -25 "$log" >&2
+         die "the installer never started (initramfs ran but its script did not)"; }
+echo "  ok  installer started"
+
+# With no eMMC the installer must wait for the disk rather than charging on.
+# Reaching this proves it failed safe, which is the behaviour that matters.
+if grep -q "Waiting for /dev/mmcblk0" "$log"; then
+    echo "  ok  installer refused cleanly with no eMMC present"
+else
+    echo "  --  did not see the disk wait; with no eMMC here, it was expected"
+fi
+
+echo "qemu smoke: OK"

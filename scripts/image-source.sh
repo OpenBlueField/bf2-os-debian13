@@ -1,0 +1,113 @@
+#!/bin/sh
+# Decide where the prebuilt kernel comes from, and emit the buildx flags for it.
+#
+# Flags go to stdout (the Makefile splices them into $(BUILDX)); the reasoning
+# goes to stderr so a human can see what happened without it corrupting the
+# flags.
+#
+# The mechanism is a buildx named context that overrides a Dockerfile stage by
+# name:
+#
+#   --build-context kernel-builder=docker-image://ghcr.io/.../bf2-kernel:<tag>
+#
+# image/Dockerfile needs no conditionals for this -- its three
+# `COPY --from=kernel-builder` sites are unchanged, and when the stage is
+# overridden BuildKit prunes the original entirely, so the 130 MB kernel source
+# is never even fetched. (Verified: with the override in place, a kernel stage
+# rigged to `exit 1` never runs and the build succeeds.)
+#
+#   KERNEL_FROM=auto     pull if the tag exists, else build     (default)
+#   KERNEL_FROM=image    pull, and fail if the tag is missing   (CI, after publish)
+#   KERNEL_FROM=source   always compile                         (offline, bisecting)
+#   KERNEL_FROM=<dir>    take it from a local directory         (fork PRs: CI
+#                        downloads the 31 MB kernel as a job artefact)
+set -eu
+
+cd "$(dirname "$0")/.."
+
+REGISTRY="${REGISTRY:-ghcr.io/openbluefield}"
+KERNEL_FROM="${KERNEL_FROM:-auto}"
+
+say() { echo "$*" >&2; }
+
+# exit 3 means "floating KERNEL_SOURCE_VERSION, no honest tag exists"
+if tag=$(./scripts/kernel-tag.sh 2>/dev/null); then
+    ref="${KERNEL_IMAGE:-${REGISTRY}/bf2-kernel:${tag}}"
+else
+    tag=""
+    ref=""
+fi
+
+emit_dir() {
+    [ -d "$1" ] || { say "==> kernel: ERROR: $1 is not a directory"; exit 1; }
+    say "==> kernel: using the prebuilt tree in $1"
+    echo "--build-context kernel-builder=$1"
+}
+
+exists() { docker buildx imagetools inspect "$1" >/dev/null 2>&1; }
+
+case "$KERNEL_FROM" in
+    source)
+        say "==> kernel: building from source (KERNEL_FROM=source)"
+        ;;
+    image)
+        [ -n "$ref" ] || { say "==> kernel: ERROR: KERNEL_FROM=image but no tag is derivable"; exit 1; }
+        exists "$ref" || { say "==> kernel: ERROR: $ref does not exist"; exit 1; }
+        say "==> kernel: using prebuilt $ref"
+        echo "--build-context kernel-builder=docker-image://${ref}"
+        ;;
+    auto)
+        if [ -z "$ref" ]; then
+            say "==> kernel: KERNEL_SOURCE_VERSION is floating, so no prebuilt can be"
+            say "    identified -- building from source."
+        elif exists "$ref"; then
+            say "==> kernel: using prebuilt $ref"
+            echo "--build-context kernel-builder=docker-image://${ref}"
+        else
+            say "==> kernel: no prebuilt for ${tag} -- building it (about 10 minutes)."
+            say "    'make kernel-status' shows which input changed."
+        fi
+        ;;
+    /*|./*)
+        emit_dir "$KERNEL_FROM"
+        ;;
+    *)
+        say "==> kernel: ERROR: KERNEL_FROM='${KERNEL_FROM}' is not auto|image|source|<dir>"
+        exit 1
+        ;;
+esac
+
+# --- the rootfs base -------------------------------------------------------
+#
+# Same idea, one difference: the kernel's consumers only COPY --from it, so a
+# local directory can stand in (which is how a fork PR passes one). rootfs-base
+# is used as a FROM base and has chroot run inside it, so it must be a real
+# image -- there is no directory option here.
+ROOTFS_FROM="${ROOTFS_FROM:-auto}"
+rtag=$(./scripts/rootfs-tag.sh)
+rref="${ROOTFS_IMAGE:-${REGISTRY}/bf2-rootfs-base:${rtag}}"
+
+case "$ROOTFS_FROM" in
+    source)
+        say "==> rootfs: bootstrapping from scratch (ROOTFS_FROM=source)"
+        ;;
+    image)
+        exists "$rref" || { say "==> rootfs: ERROR: $rref does not exist"; exit 1; }
+        say "==> rootfs: using prebuilt $rref"
+        echo "--build-context rootfs-base=docker-image://${rref}"
+        ;;
+    auto)
+        if exists "$rref"; then
+            say "==> rootfs: using prebuilt $rref"
+            echo "--build-context rootfs-base=docker-image://${rref}"
+        else
+            say "==> rootfs: no prebuilt for ${rtag} -- bootstrapping it under"
+            say "    emulation (about 10 minutes). This is the debootstrap and"
+            say "    apt install; it changes only with packages.txt or the epoch."
+        fi
+        ;;
+    *)
+        say "==> rootfs: ERROR: ROOTFS_FROM='${ROOTFS_FROM}' is not auto|image|source"
+        exit 1
+        ;;
+esac

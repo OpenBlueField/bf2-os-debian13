@@ -1,0 +1,16 @@
+# Validation gate for MLX5=1 builds. Checked by build-kernel in addition to
+# required-symbols.txt, using the same exact-match rule -- so =y vs =m is
+# enforced too.
+#
+# MLX5_CORE_EN is the one worth guarding hardest: without it mlx5_core still
+# builds and still binds, but provides no Ethernet at all. That failure only
+# shows up on hardware, as a driver that loads cleanly and creates no netdevs.
+
+CONFIG_MLX5_CORE=m
+CONFIG_MLX5_CORE_EN=y
+CONFIG_MLX5_ESWITCH=y
+CONFIG_MLX5_BRIDGE=y
+CONFIG_MLX5_SF=y
+CONFIG_MLX5_SF_MANAGER=y
+CONFIG_BRIDGE=m
+CONFIG_VLAN_8021Q=m

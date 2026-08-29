@@ -1,0 +1,67 @@
+#!/bin/sh
+# Assert the rootfs payload carries a usable identity and no build-time one.
+#
+# Two failure classes, both silent:
+#
+# 1. The root password never reaching the image. BuildKit excludes a secret's
+#    contents from the layer cache key -- that is what keeps it out of the
+#    cache -- so a changed password does not by itself invalidate the layer that
+#    applies it. That once produced a byte-identical artifact carrying the
+#    PREVIOUS password, with no warning. The build works around it by keying the
+#    password stage on a digest of the password; this checks the result.
+#
+# 2. Build-time identity surviving into the image. openssh-server's postinst
+#    runs ssh-keygen -A at package-install time, i.e. inside the builder, so
+#    every card flashed from one image would share host keys. The image builds,
+#    boots and serves SSH perfectly either way; there is no error and no log
+#    line. For a failure with no symptom, the check is the fix.
+#
+#   check-payload <rootfs.tar.xz>
+set -eu
+
+tar_xz="${1:?usage: check-payload <rootfs.tar.xz>}"
+[ -s "$tar_xz" ] || { echo "FAIL: $tar_xz is missing or empty" >&2; exit 1; }
+
+fail=0
+note() { echo "  FAIL: $*" >&2; fail=1; }
+ok()   { echo "  ok  $*"; }
+
+shadow=$(tar -xOf "$tar_xz" ./etc/shadow 2>/dev/null | grep '^root:' || true)
+[ -n "$shadow" ] || note "no root entry in /etc/shadow"
+field=$(printf '%s' "$shadow" | cut -d: -f2)
+case "$field" in
+    "")        note "root has an EMPTY password field -- anyone can log in" ;;
+    '*'|'!'|'!*') note "root is locked ('$field'); the password never reached the image" ;;
+    '$y$'*)    ok "root has a yescrypt hash (Debian 13's default)" ;;
+    '$'*)      ok "root has a password hash ($(printf '%s' "$field" | cut -d'$' -f2) algorithm)" ;;
+    *)         note "root's password field is not a hash: '$field'" ;;
+esac
+
+keys=$(tar -tf "$tar_xz" 2>/dev/null | grep 'etc/ssh/ssh_host_' || true)
+if [ -n "$keys" ]; then
+    note "build-time SSH host keys survived into the image:
+$(printf '%s' "$keys" | sed 's/^/         /')
+       every card flashed from this image would share them"
+else
+    ok "no build-time SSH host keys (regenerated per card on first boot)"
+fi
+
+# Present but empty is the required state. Absent makes systemd generate a
+# transient one; non-empty means every card shares an identity, and the DPU
+# gets a new DHCP lease on every reboot.
+if tar -tf "$tar_xz" ./etc/machine-id >/dev/null 2>&1; then
+    size=$(tar -xOf "$tar_xz" ./etc/machine-id 2>/dev/null | wc -c)
+    [ "$size" = 0 ] && ok "/etc/machine-id is present and empty" \
+                    || note "/etc/machine-id is $size bytes; it must be empty, not pre-seeded"
+else
+    note "/etc/machine-id is absent; it must exist and be empty"
+fi
+
+n=$(tar -tf "$tar_xz" 2>/dev/null | wc -l)
+[ "$n" -gt 5000 ] && ok "$n entries in the payload" \
+                  || note "only $n entries -- the archive looks truncated"
+
+echo
+[ "$fail" = 0 ] && { echo "payload: OK"; exit 0; }
+echo "payload: FAILED" >&2
+exit 1

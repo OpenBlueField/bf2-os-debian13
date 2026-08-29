@@ -1,0 +1,17 @@
+# Addresses for in-band IPMI (see /usr/local/sbin/bf2-ipmb-host).
+#
+# BMC_ADDR  the BMC's I2C address. 0x10 (7-bit) is the standard BMC IPMB
+#           address 0x20 (8-bit), and is what NVIDIA's own scripts use.
+# HOST_ADDR the address this card registers itself at, as an I2C slave.
+#BMC_ADDR=0x10
+#HOST_ADDR=0x30
+
+# HANDSHAKE_TIMEOUT  how long to keep re-binding the driver while waiting for
+#           the BMC to answer, in seconds. The driver probes exactly once and
+#           does not retry itself, so a cold-booted BMC that is not ready yet
+#           fails the probe permanently unless something binds it again.
+#           Raise this if a cold boot still loses the race; keep
+#           TimeoutStartSec= in bf2-ipmb-host.service above it.
+# RETRY_INTERVAL  seconds between attempts.
+#HANDSHAKE_TIMEOUT=180
+#RETRY_INTERVAL=5
