@@ -34,7 +34,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  # NOT ghcr.io/${{ github.repository_owner }} directly: an org name may be
+  # mixed case ("OpenBlueField") and a registry reference may not. The config
+  # job lowercases it and exports it; everything else takes it from there.
+  REGISTRY_RAW: ghcr.io/${{ github.repository_owner }}
 
 jobs:
   lint:
@@ -51,6 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
+      registry: ${{ steps.resolve.outputs.registry }}
       kernel_tag: ${{ steps.resolve.outputs.kernel_tag }}
       kernel_hit: ${{ steps.resolve.outputs.kernel_hit }}
       rootfs_tag: ${{ steps.resolve.outputs.rootfs_tag }}
@@ -67,6 +71,16 @@ jobs:
       - name: Work out whether a prebuilt kernel exists
         id: resolve
         run: |
+          REGISTRY=$(printf '%s' "$REGISTRY_RAW" | tr '[:upper:]' '[:lower:]')
+          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
+
+          # An invalid reference and an unpublished one both make `imagetools
+          # inspect` fail, so a malformed registry would look like a permanent
+          # cache miss rather than an error. Refuse it outright.
+          case "$REGISTRY" in
+            *[A-Z]*) echo "::error::registry '${REGISTRY}' is not lowercase"; exit 1 ;;
+          esac
+
           tag="$(./scripts/kernel-tag.sh)"
           echo "kernel_tag=${tag}" >> "$GITHUB_OUTPUT"
           if docker buildx imagetools inspect "${REGISTRY}/bf2-kernel:${tag}" >/dev/null 2>&1; then
@@ -101,6 +115,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      REGISTRY: ${{ needs.config.outputs.registry }}
     steps:
       # This job ALWAYS runs and skips internally, rather than being skipped by
       # an `if:` on the job. A skipped job makes everything that `needs:` it skip
@@ -146,6 +162,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      REGISTRY: ${{ needs.config.outputs.registry }}
     steps:
       # Always runs, skips internally -- see the kernel job.
       - name: Prebuilt rootfs base already published

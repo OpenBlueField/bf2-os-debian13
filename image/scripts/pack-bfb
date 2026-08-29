@@ -21,6 +21,7 @@ BASE_BFB="${BSP_DIR}/lib/firmware/mellanox/boot/default.bfb"
 CAPSULE="${BSP_DIR}/lib/firmware/mellanox/boot/capsule/boot_update2.cap"
 BF2=/usr/local/bin/bf2-tool
 
+# shellcheck disable=SC2154  # rc is assigned by this very trap body
 trap 'rc=$?; echo "ERROR: pack-bfb line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
 die() { echo "ERROR: $*" >&2; exit 1; }
 

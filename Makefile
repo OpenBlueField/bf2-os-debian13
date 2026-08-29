@@ -206,7 +206,10 @@ check:
 # that can change it, so it is built once and then pulled -- by CI and by
 # contributors alike.
 KERNEL_TAG    ?= $(shell scripts/kernel-tag.sh)
-REGISTRY      ?= ghcr.io/openbluefield
+# Lowercased on use: registry references must be, and a GitHub org name need
+# not be (this one is "OpenBlueField"). A mixed-case ref fails to parse.
+REGISTRY_RAW  ?= ghcr.io/openbluefield
+REGISTRY       = $(shell printf '%s' '$(REGISTRY_RAW)' | tr '[:upper:]' '[:lower:]')
 KERNEL_IMAGE  ?= $(REGISTRY)/bf2-kernel:$(KERNEL_TAG)
 
 kernel-tag:

@@ -13,6 +13,7 @@ REQUIRED="${CONFIG_DIR}/required-symbols.txt"
 REQUIRED_MLX5="${CONFIG_DIR}/required-symbols-mlx5.txt"
 MLX5="${MLX5:-1}"
 
+# shellcheck disable=SC2154  # rc is assigned by this very trap body
 trap 'rc=$?; echo "ERROR: build-kernel line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
 
 die() { echo "ERROR: $*" >&2; exit 1; }

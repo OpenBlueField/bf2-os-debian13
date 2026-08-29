@@ -25,7 +25,11 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-REGISTRY="${REGISTRY:-ghcr.io/openbluefield}"
+# Registry references must be lowercase, and a GitHub org name need not be:
+# this one is "OpenBlueField". A mixed-case ref does not merely fail to pull, it
+# fails to *parse* -- and because an existence check treats any error as "not
+# published", it would silently report a miss forever and never use a prebuilt.
+REGISTRY=$(printf '%s' "${REGISTRY:-ghcr.io/openbluefield}" | tr '[:upper:]' '[:lower:]')
 KERNEL_FROM="${KERNEL_FROM:-auto}"
 
 say() { echo "$*" >&2; }

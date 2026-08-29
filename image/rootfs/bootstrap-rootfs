@@ -7,6 +7,7 @@ set -Eeuo pipefail
 ROOTFS=/work/rootfs
 PACKAGES=/src/packages.txt
 
+# shellcheck disable=SC2154  # rc is assigned by this very trap body
 trap 'rc=$?; echo "ERROR: bootstrap-rootfs line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
 
 [ -s "$PACKAGES" ] || { echo "ERROR: missing ${PACKAGES}" >&2; exit 1; }

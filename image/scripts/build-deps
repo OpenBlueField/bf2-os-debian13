@@ -16,6 +16,7 @@ BUILD_DIR=/build/output
 KERNEL_OUT=/kernel-out
 WORK=/build/deps
 
+# shellcheck disable=SC2154  # rc is assigned by this very trap body
 trap 'rc=$?; echo "ERROR: build-deps line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -32,7 +33,7 @@ for dep in "$DEPS_DIR"/*/; do
     name=$(basename "$dep")
     [ -f "${dep}MANIFEST" ] || { echo "==> Skipping ${name}: no MANIFEST"; continue; }
 
-    URL= COMMIT= LICENCE= MODULES=
+    URL=''; COMMIT=''; LICENCE=''; MODULES=''
     # shellcheck disable=SC1090
     . "${dep}MANIFEST"
     [ -n "$URL" ]     || die "${name}: MANIFEST has no URL"
