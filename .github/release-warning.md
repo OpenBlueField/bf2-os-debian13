@@ -1,37 +1,18 @@
-## ⚠️ The root password is `debian`
-
-Written here rather than left for you to discover: this image ships a **known,
-shared root password**, and `PermitRootLogin yes` is set. Anyone holding this
-file has root on every DPU installed from it.
-
-```
-login: root
-password: debian
-```
-
-It is a lab image, not a hardened one. Change the password on first boot:
-
-```sh
-passwd
-```
-
-Or build your own, which takes about three minutes on a machine that has never
-built it before:
-
-```sh
-make bfb ROOT_PASSWORD='something-you-chose'
-```
-
-The build itself has no default password — it must be given. Only this published
-image has one, and only so that it can be logged into at all.
+> [!CAUTION]
+> This image is compiled using a well-known default root password `debian`.
+> After flashing, take immediate action and change the password!
+> Also take note that the OpenSSH configuration `PermitRootLogin` is set to `yes`
 
 ## What's in it
 
-Debian 13 (trixie) arm64 with a 6.12 kernel configured for BlueField-2, packed
-into a `.bfb` alongside NVIDIA's signed boot chain. Root is mounted read-only;
-`rw` and `ro` toggle it.
+The firmware image (.bfb) contains a Debian 13 (Trixie) arm64 build
+with a 6.12 kernel and NVIDIA's signed boot chain included.
 
-Flash it with [bf2-tool](https://github.com/OpenBlueField/bf2-tool):
+By default the file system is in read only to keep the eMMC healthy as long as possible.
+
+Switching between read-write / read-only is possible using the command `rw` and `ro`
+
+Flash the image with [bf2-tool](https://github.com/OpenBlueField/bf2-tool):
 
 ```sh
 bf2-tool flash bf2-debian13.bfb

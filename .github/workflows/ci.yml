@@ -95,10 +95,10 @@ jobs:
           echo "rootfs_tag=${rtag}" >> "$GITHUB_OUTPUT"
           if docker buildx imagetools inspect "${REGISTRY}/bf2-rootfs-base:${rtag}" >/dev/null 2>&1; then
             echo "rootfs_hit=true" >> "$GITHUB_OUTPUT"
-            echo "Prebuilt root filesystem ${rtag} is published" >> "$GITHUB_STEP_SUMMARY"
+            echo "Prebuilt root filesystem base ${rtag} is published" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "rootfs_hit=false" >> "$GITHUB_OUTPUT"
-            echo "No prebuilt root filesystem for ${rtag} -- Will be bootstrapped" >> "$GITHUB_STEP_SUMMARY"
+            echo "No prebuilt root filesystem base for ${rtag} -- Will be bootstrapped" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - uses: actions/upload-artifact@v7
@@ -155,7 +155,7 @@ jobs:
           retention-days: 7
 
   rootfs-base:
-    name: Root filesystem
+    name: Root filesystem base
     needs: [config]
     runs-on: ubuntu-latest
     timeout-minutes: 60
