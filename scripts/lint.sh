@@ -78,6 +78,21 @@ missing=$(awk -F: '/^[a-z][a-z0-9-]*:/ { print $2 }' Makefile | tr ' ' '\n' \
 [ -z "$missing" ] || note "prerequisite with no rule and no file: $(echo "$missing" | tr '\n' ' ')"
 [ "$fail" = 1 ] || ok "every .PHONY target has a rule, every prerequisite resolves"
 
+echo "==> prebuilt resolution"
+# Every recipe that builds a stage which CONSUMES the kernel or the rootfs base
+# must resolve them first, or it silently rebuilds both from source. `make
+# rootfs` did exactly that: `make bfb` pulled in three minutes and the `rootfs`
+# beside it in the same CI step spent twenty rebuilding what had just been
+# pulled, which read as "the image job is slow" rather than as a bug.
+for t in bfb rootfs; do
+    recipe=$(awk -v t="^${t}: " '$0 ~ t {f=1} f && /^\t/ {print} f && !/^\t/ && !($0 ~ t) {exit}' Makefile)
+    case "$recipe" in
+        *image-source.sh*) ;;
+        *) note "the '${t}' recipe does not resolve prebuilts (scripts/image-source.sh)" ;;
+    esac
+done
+[ "$fail" = 1 ] || ok "bfb and rootfs both resolve prebuilt images"
+
 echo "==> one artifact export"
 # One export path for the image. A second --target artifact would mean two
 # buildx invocations producing artefacts, and the password stage re-salts on

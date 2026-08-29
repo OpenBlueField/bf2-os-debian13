@@ -117,7 +117,8 @@ config: builder
 rootfs: builder bf2-tool require-password
 	@mkdir -p $(OUT)/rootfs
 	@export ROOT_PASSWORD='$(ROOT_PASSWORD)'; \
-	$(BUILDX) --target rootfs-artifact \
+	ctx=$$(scripts/image-source.sh) || exit 1; \
+	$(BUILDX) $$ctx --target rootfs-artifact \
 	    --secret id=root_password,env=ROOT_PASSWORD \
 	    --output type=local,dest=$(OUT)/rootfs $(CTX)
 	@ls -lh $(OUT)/rootfs

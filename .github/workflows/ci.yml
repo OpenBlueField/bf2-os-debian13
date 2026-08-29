@@ -41,7 +41,7 @@ env:
 
 jobs:
   lint:
-    name: lint
+    name: Linting
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -50,7 +50,7 @@ jobs:
         run: ./scripts/lint.sh
 
   config:
-    name: kernel config
+    name: Kernel configuration
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -85,20 +85,20 @@ jobs:
           echo "kernel_tag=${tag}" >> "$GITHUB_OUTPUT"
           if docker buildx imagetools inspect "${REGISTRY}/bf2-kernel:${tag}" >/dev/null 2>&1; then
             echo "kernel_hit=true" >> "$GITHUB_OUTPUT"
-            echo "prebuilt kernel ${tag} is published" >> "$GITHUB_STEP_SUMMARY"
+            echo "Prebuilt kernel ${tag} is published" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "kernel_hit=false" >> "$GITHUB_OUTPUT"
-            echo "no prebuilt kernel for ${tag} -- it will be built" >> "$GITHUB_STEP_SUMMARY"
+            echo "No prebuilt kernel for ${tag} -- Will be built" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           rtag="$(./scripts/rootfs-tag.sh)"
           echo "rootfs_tag=${rtag}" >> "$GITHUB_OUTPUT"
           if docker buildx imagetools inspect "${REGISTRY}/bf2-rootfs-base:${rtag}" >/dev/null 2>&1; then
             echo "rootfs_hit=true" >> "$GITHUB_OUTPUT"
-            echo "prebuilt rootfs base ${rtag} is published" >> "$GITHUB_STEP_SUMMARY"
+            echo "Prebuilt root filesystem ${rtag} is published" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "rootfs_hit=false" >> "$GITHUB_OUTPUT"
-            echo "no prebuilt rootfs base for ${rtag} -- it will be bootstrapped" >> "$GITHUB_STEP_SUMMARY"
+            echo "No prebuilt root filesystem for ${rtag} -- Will be bootstrapped" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - uses: actions/upload-artifact@v7
@@ -108,7 +108,7 @@ jobs:
           retention-days: 14
 
   kernel:
-    name: kernel
+    name: Kernel
     needs: [config]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -124,7 +124,7 @@ jobs:
       # startup buys immunity from it.
       - name: Prebuilt kernel already published
         if: needs.config.outputs.kernel_hit == 'true'
-        run: echo "hit ${{ needs.config.outputs.kernel_tag }} -- nothing to do" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Detected ${{ needs.config.outputs.kernel_tag }} -- no built needed" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v7
         if: needs.config.outputs.kernel_hit != 'true'
@@ -155,7 +155,7 @@ jobs:
           retention-days: 7
 
   rootfs-base:
-    name: rootfs base
+    name: Root filesystem
     needs: [config]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -166,9 +166,9 @@ jobs:
       REGISTRY: ${{ needs.config.outputs.registry }}
     steps:
       # Always runs, skips internally -- see the kernel job.
-      - name: Prebuilt rootfs base already published
+      - name: Prebuilt root filesystem base already published
         if: needs.config.outputs.rootfs_hit == 'true'
-        run: echo "hit ${{ needs.config.outputs.rootfs_tag }} -- nothing to do" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Detected ${{ needs.config.outputs.rootfs_tag }} -- no built needed" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v7
         if: needs.config.outputs.rootfs_hit != 'true'
@@ -191,7 +191,7 @@ jobs:
           make rootfs-publish ROOTFS_TAG='${{ needs.config.outputs.rootfs_tag }}'
 
   image:
-    name: image
+    name: Imaging
     needs: [lint, config, kernel, rootfs-base]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -265,7 +265,7 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
 
   release:
-    name: release
+    name: Release
     needs: [image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
