@@ -195,8 +195,20 @@ jobs:
     needs: [lint, config, kernel, rootfs-base]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # To PULL the kernel and rootfs base. GHCR packages are private until
+      # someone makes them public, and an unauthenticated pull of a private
+      # package is a 403 -- which the resolver would otherwise read as "not
+      # published" and rebuild both from source, on every run.
+      packages: read
+    env:
+      REGISTRY: ${{ needs.config.outputs.registry }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Log in to the registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
 
       - name: Reclaim runner disk
         run: ./scripts/free-disk.sh

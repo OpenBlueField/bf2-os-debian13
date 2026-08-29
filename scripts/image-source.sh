@@ -48,7 +48,28 @@ emit_dir() {
     echo "--build-context kernel-builder=$1"
 }
 
-exists() { docker buildx imagetools inspect "$1" >/dev/null 2>&1; }
+# A registry cannot always tell you the difference between "not published" and
+# "not visible to you", and GHCR deliberately does not: a private package and a
+# non-existent one both come back 403, because answering otherwise would leak
+# which packages exist. So this cannot decide, and must not pretend to.
+#
+# What it can do is refuse to be silent. Treating an auth failure as a cache
+# miss is correct -- we build from source, which always works -- but doing it
+# quietly is how a caching layer degrades into "it never seems to help". GHCR
+# packages are private until someone makes them public, so this is the likely
+# reading of a 403 on a tag we just computed.
+exists() {
+    err=$(docker buildx imagetools inspect "$1" 2>&1) && return 0
+    case "$err" in
+        *401*|*403*|*[Uu]nauthorized*|*denied*|*"fetch anonymous token"*)
+            say "    note: the registry refused access to ${1##*/} rather than"
+            say "    reporting it absent. If that image does exist, this build is about"
+            say "    to redo work for nothing -- make the package public, or log in with"
+            say "    'docker login ghcr.io' first."
+            ;;
+    esac
+    return 1
+}
 
 case "$KERNEL_FROM" in
     source)
