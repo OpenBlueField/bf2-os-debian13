@@ -52,14 +52,19 @@ Measured on an 8-core builder:
 
 | | |
 |---|---|
-| cold kernel build | **17m 00s** |
-| the same, consuming a prebuilt kernel | **7.9s** (with `--no-cache`, byte-identical `vmlinuz`) |
-| full `make bfb`, cold rootfs | **14m 43s** |
-| full `make bfb`, rootfs cached | **1m 46s** |
+| **fresh machine, empty cache, nothing to compile** | **3m 14s** |
+| the same machine with nothing published — kernel compile | 17m 00s |
+| — plus bootstrapping the rootfs under emulation | ~10m |
+| incremental rebuild after an edit | 1m 46s |
 
-That last figure is the one you will actually live with: the floor is the
-password stage, which is forced to re-run every build, plus building the
-installer initramfs under emulation.
+The first line is the one that matters and it is measured, not estimated: a
+builder with a completely empty cache, pulling both prebuilts, produced a
+flashable `.bfb` in 3m14s having compiled nothing and bootstrapped nothing. Only
+the stages that genuinely must run did: applying the overlay, compressing the
+payload, and building the installer initramfs under emulation.
+
+Without the prebuilts that same machine spends about half an hour before it
+reaches the same point.
 
 The Debian rootfs gets the same treatment. `debootstrap` plus ~50 packages, all
 of it under emulation, is the other expensive step and it changes only when
