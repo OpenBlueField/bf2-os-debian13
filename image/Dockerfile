@@ -8,7 +8,7 @@
 # compression and BFB packing -- mlx-mkbfb is a self-contained Python script and
 # the NVIDIA .debs only need `dpkg-deb --extract`.
 
-ARG KERNEL_SOURCE_VERSION=6.12.101-1
+ARG KERNEL_SOURCE_VERSION=6.12.107-1
 ARG KERNEL_BUILD_JOBS=0
 ARG MLX5=1
 

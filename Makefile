@@ -7,7 +7,7 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 # --- build inputs ----------------------------------------------------------
-KERNEL_SOURCE_VERSION ?= 6.12.101-1
+KERNEL_SOURCE_VERSION ?= 6.12.107-1
 DOCA_REPO_VERSION     ?= 3.4.0
 BSP_VERSION           ?= 4.15.0-13977
 JOBS                  ?= $(shell nproc)

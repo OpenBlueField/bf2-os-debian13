@@ -44,10 +44,10 @@ registry. If it is published, the build fetches 11 MB instead of compiling:
 
 ```
 $ make kernel-tag
-6.12.101-bf2-e40781418e0a1975
+6.12.107-bf2-154583008cd5252e
 
 $ make bfb ROOT_PASSWORD=...
-==> kernel: using prebuilt ghcr.io/openbluefield/bf2-kernel:6.12.101-bf2-e40781418e0a1975
+==> kernel: using prebuilt ghcr.io/openbluefield/bf2-kernel:6.12.107-bf2-154583008cd5252e
 ```
 
 Measured on an 8-core builder:
