@@ -1,0 +1,32 @@
+# bf2-storage configuration -- https://github.com/OpenBlueField/bf2-storage
+#
+# The host sees one NVMe controller (nvme0, host PCI 03:00.3) and, until
+# something is attached, no namespaces on it.
+#
+# The root filesystem is read-only. To change this file:
+#     rw; editor /etc/bf2-storage/config.yaml; bf2-storage config reload; ro
+# or change the running daemon and keep the result:
+#     bf2-storage volume create scratch ram size=8G
+#     bf2-storage attach scratch
+#     rw; bf2-storage config save; ro      (comments here are not kept)
+#
+# Volumes that must survive a reboot go on /data, the writable partition.
+# `bf2-storage backends` lists the volume types and their settings.
+
+functions:
+  nvme0:
+    model: BF2 Storage
+
+volumes: {}
+#  vm1:
+#    type: file
+#    path: /data/bf2-storage/vm1.img
+#    size: 16G
+#    block_size: 4096
+#  scratch:
+#    type: ram
+#    size: 4G
+
+attach: []
+#  - volume: vm1
+#    nsid: 1

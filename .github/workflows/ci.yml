@@ -147,11 +147,18 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
           make kernel-publish KERNEL_TAG='${{ needs.config.outputs.kernel_tag }}'
 
+      # The whole kernel-builder stage (Image, modules, config), the layout a
+      # KERNEL_FROM directory must have -- not out/kernel/, which is boot/ only.
+      # Cached from the step above, so it costs an export, not a build.
+      - name: Export the kernel tree
+        if: needs.config.outputs.kernel_hit != 'true' && github.event_name == 'pull_request'
+        run: make kernel-tree
+
       - uses: actions/upload-artifact@v7
         if: needs.config.outputs.kernel_hit != 'true' && github.event_name == 'pull_request'
         with:
           name: kernel-tree
-          path: out/kernel/
+          path: out/kernel-tree/
           retention-days: 7
 
   rootfs-base:

@@ -19,8 +19,9 @@
 #   KERNEL_FROM=auto     pull if the tag exists, else build     (default)
 #   KERNEL_FROM=image    pull, and fail if the tag is missing   (CI, after publish)
 #   KERNEL_FROM=source   always compile                         (offline, bisecting)
-#   KERNEL_FROM=<dir>    take it from a local directory         (fork PRs: CI
-#                        downloads the 31 MB kernel as a job artefact)
+#   KERNEL_FROM=<dir>    take it from a local directory         (pull requests:
+#                        `make kernel-tree` in the kernel job, handed over as a
+#                        job artefact -- NOT out/kernel/, which lacks modules)
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -44,6 +45,14 @@ fi
 
 emit_dir() {
     [ -d "$1" ] || { say "==> kernel: ERROR: $1 is not a directory"; exit 1; }
+    # It stands in for the whole kernel-builder stage, whose consumers COPY
+    # /kernel-out/ and /kernel-build.txt. Checked here, because BuildKit's own
+    # complaint ("failed to calculate checksum of ref ...") does not say why.
+    if [ ! -d "$1/kernel-out/boot" ] || [ ! -d "$1/kernel-out/lib/modules" ] || [ ! -f "$1/kernel-build.txt" ]; then
+        say "==> kernel: ERROR: $1 is not a kernel tree (no kernel-out/boot, kernel-out/lib/modules"
+        say "    or kernel-build.txt) -- make one with \`make kernel-tree\`, not \`make kernel\`"
+        exit 1
+    fi
     say "==> kernel: using the prebuilt tree in $1"
     echo "--build-context kernel-builder=$1"
 }

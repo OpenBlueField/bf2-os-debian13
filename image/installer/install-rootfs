@@ -14,6 +14,14 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 DISK=/dev/mmcblk0
 EFI_PART=${DISK}p1
 ROOT_PART=${DISK}p2
+DATA_PART=${DISK}p3
+# A writable partition for data that must survive a reboot (bf2-storage's disk
+# images, for one), so the root can stay read-only. Fixed size; the root gets
+# whatever is left. Like everything else here, it is erased by every install.
+DATA_MIB=24576
+# The root needs far less (a fresh install uses ~0.7 GB), but leave room for
+# packages. On an eMMC too small for both, the data partition is left out.
+MIN_ROOT_MIB=8192
 TARGET=/target
 # Every one of these is a private copy of the real binary. The normal paths are
 # occupied by BusyBox applets, which have narrower option sets.
@@ -95,14 +103,33 @@ done
 [ -b "$DISK" ] || fail "${DISK} never appeared (dwmmc_bluefield / sdhci-dwcmshc)"
 
 # --- partition -------------------------------------------------------------
+# Layout, in 512-byte sectors:
+#   p1  EFI System   2048, 256 MiB
+#   p2  Debian root  everything up to p3
+#   p3  BF2 data     the last DATA_MIB, 1 MiB aligned (if it fits)
 status "Partitioning ${DISK}"
-"$SFDISK" --wipe always --wipe-partitions always "$DISK" <<'EOF' || fail "sfdisk failed"
-label: gpt
-first-lba: 2048
+EFI_START=2048
+ROOT_START=$((EFI_START + 524288))
+total=$("$BLOCKDEV" --getsz "$DISK") || fail "cannot read the size of ${DISK}"
+# The backup GPT occupies the last 33 sectors.
+data_start=$(( (total - 34 - DATA_MIB * 2048) / 2048 * 2048 ))
+if [ $(( (data_start - ROOT_START) / 2048 )) -ge "$MIN_ROOT_MIB" ]; then
+    WITH_DATA=1
+    root_size="size=$((data_start - ROOT_START)), "
+else
+    WITH_DATA=0
+    root_size=""
+    warn "${DISK} is too small for a ${DATA_MIB} MiB data partition; installing without /data"
+fi
 
-start=2048, size=524288, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
-type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Debian root"
-EOF
+{
+    printf 'label: gpt\nfirst-lba: 2048\n\n'
+    printf 'start=%s, size=524288, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"\n' "$EFI_START"
+    printf 'start=%s, %stype=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Debian root"\n' "$ROOT_START" "$root_size"
+    if [ "$WITH_DATA" = 1 ]; then
+        printf 'start=%s, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="BF2 data"\n' "$data_start"
+    fi
+} | "$SFDISK" --wipe always --wipe-partitions always "$DISK" || fail "sfdisk failed"
 
 sync
 "$BLOCKDEV" --rereadpt "$DISK" 2>/dev/null || true
@@ -114,6 +141,13 @@ while { [ ! -b "$EFI_PART" ] || [ ! -b "$ROOT_PART" ]; } && [ "$attempt" -lt 30 
 done
 [ -b "$EFI_PART" ]  || fail "${EFI_PART} did not appear"
 [ -b "$ROOT_PART" ] || fail "${ROOT_PART} did not appear"
+if [ "$WITH_DATA" = 1 ]; then
+    attempt=0
+    while [ ! -b "$DATA_PART" ] && [ "$attempt" -lt 30 ]; do
+        attempt=$((attempt + 1)); sleep 1
+    done
+    [ -b "$DATA_PART" ] || fail "${DATA_PART} did not appear"
+fi
 
 # --- format ----------------------------------------------------------------
 status "Creating eMMC filesystems"
@@ -123,6 +157,9 @@ status "Creating eMMC filesystems"
 # and fall back to its internal table. That is expected, not a failure.
 run "$MKFS_FAT" -F 32 -n BF2EFI "$EFI_PART"
 run "$MKFS_EXT4" -t ext4 -F -L BF2ROOT "$ROOT_PART"
+if [ "$WITH_DATA" = 1 ]; then
+    run "$MKFS_EXT4" -t ext4 -F -L BF2DATA "$DATA_PART"
+fi
 
 run mkdir -p "$TARGET"
 run mount "$ROOT_PART" "$TARGET"
@@ -147,9 +184,15 @@ status "Extracting Debian root filesystem"
 # noatime matters as much as ro: without it every read updates an inode.
 # /tmp, /var/tmp and /var/log are tmpfs so ordinary runtime churn never reaches
 # the flash at all.
+#
+# /data is the one place meant to be written: it holds what has to persist, so
+# the root never needs to be writable for it. nofail plus a short device
+# timeout: a missing data partition costs /data, not the boot.
+run mkdir -p "$TARGET/data"
 cat > "$TARGET/etc/fstab" <<'EOF'
 LABEL=BF2ROOT /         ext4 ro,noatime,errors=remount-ro 0 1
 LABEL=BF2EFI  /boot/efi vfat ro,noatime,umask=0077        0 2
+LABEL=BF2DATA /data     ext4 rw,noatime,nofail,x-systemd.device-timeout=10s 0 2
 
 tmpfs         /tmp      tmpfs rw,nosuid,nodev,size=256m,mode=1777 0 0
 tmpfs         /var/tmp  tmpfs rw,nosuid,nodev,size=64m,mode=1777  0 0

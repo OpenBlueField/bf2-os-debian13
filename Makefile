@@ -17,6 +17,14 @@ JOBS                  ?= $(shell nproc)
 # appears only in the host's dmesg. A minimal image is a deliberate choice, not
 # a safe default.
 MLX5                  ?= 1
+# RDMA=1 adds the verbs stack (mlx5_ib, uverbs) and the bf2-storage NVMe
+# emulation daemon. Off by default: Ethernet does not need it. Requires MLX5=1.
+RDMA                  ?= 0
+# Where RDMA=1 gets bf2-storage: a pinned release (BF2_STORAGE_VERSION), or a
+# local static aarch64 build (BF2_STORAGE_BIN=path) -- see
+# scripts/fetch-bf2-storage.sh.
+BF2_STORAGE_VERSION   ?=
+BF2_STORAGE_BIN       ?=
 # The serial consoles cannot negotiate a terminal type, so the DPU has to assume
 # one. systemd's fallback is vt220, which has no colours -- hence a monochrome
 # htop over `bf2-tool console`. Set `linux` for a conservative 8 colours, or `vt220`
@@ -39,16 +47,18 @@ BUILDX  = $(DOCKER) buildx build --builder $(BUILDER) --platform linux/arm64 \
             --build-arg KERNEL_SOURCE_VERSION=$(KERNEL_SOURCE_VERSION) \
             --build-arg KERNEL_BUILD_JOBS=$(JOBS) \
             --build-arg MLX5=$(MLX5) \
+            --build-arg RDMA=$(RDMA) \
             --build-arg CONSOLE_TERM=$(CONSOLE_TERM) \
             --build-arg DOCA_REPO_VERSION=$(DOCA_REPO_VERSION) \
             --build-arg BSP_VERSION=$(BSP_VERSION) \
             --build-arg CACHEBUST=$$(printf '%s' "bf2os-v1:$$ROOT_PASSWORD" | sha256sum | cut -c1-16) \
             --build-context bf2bin=$(OUT)/bin \
+            --build-context bf2storage=$(OUT)/bf2-storage \
             --build-context deps=$(CURDIR)/deps \
             --progress plain
 
-.PHONY: help builder kernel config rootfs bfb bf2-tool verify report \
-        bootstrap check smoke release kernel-tag kernel-image kernel-publish \
+.PHONY: help builder kernel config rootfs bfb bf2-tool bf2-storage verify report \
+        bootstrap check smoke release kernel-tag kernel-image kernel-tree kernel-publish \
         rootfs-tag rootfs-publish test clean clean-cache distclean require-password
 
 help:
@@ -64,6 +74,7 @@ help:
 	@echo
 	@echo "Packer (downloaded, not built here):"
 	@echo "  make bf2-tool   Fetch the pinned bf2-tool release -> $(OUT)/bin/"
+	@echo "  make bf2-storage  RDMA=1 only: fetch the storage daemon -> $(OUT)/bf2-storage/"
 	@echo
 	@echo "Talking to the card is bf2-tool's job, not this repository's:"
 	@echo "  bf2-tool flash $(BFB)"
@@ -78,6 +89,9 @@ help:
 	@echo "Options:  ROOT_PASSWORD=...  JOBS=$(JOBS)"
 	@echo "          MLX5=0  build without the ConnectX datapath -- this also"
 	@echo "                  takes the HOST's 25GbE ports down"
+	@echo "          RDMA=1  add the RDMA/verbs stack (mlx5_ib, uverbs) and the"
+	@echo "                  bf2-storage NVMe emulation daemon; needs MLX5=1 and"
+	@echo "                  BF2_STORAGE_VERSION=x.y.z or BF2_STORAGE_BIN=path"
 
 # --- builder ---------------------------------------------------------------
 builder:
@@ -92,8 +106,11 @@ builder:
 	@# never reads. bf2bin is only consumed by the bfb-packer stage, but without
 	@# the directory `make config` fails on a fresh clone with "failed to get
 	@# build context bf2bin". An empty directory satisfies the validation; the
-	@# bfb target depends on bf2-tool, which fills it.
-	@mkdir -p $(OUT)/bin
+	@# bfb target depends on bf2-tool, which fills it. bf2storage likewise, and
+	@# it must be EMPTY unless RDMA=1, so a daemon fetched for an earlier RDMA
+	@# build cannot ride along into one without it.
+	@mkdir -p $(OUT)/bin $(OUT)/bf2-storage
+	@if [ "$(RDMA)" != 1 ]; then rm -f $(OUT)/bf2-storage/*; fi
 
 # --- kernel ----------------------------------------------------------------
 kernel: builder
@@ -114,7 +131,7 @@ config: builder
 	fi
 
 # --- rootfs (diagnostic) ---------------------------------------------------
-rootfs: builder bf2-tool require-password
+rootfs: builder bf2-tool $(if $(filter 1,$(RDMA)),bf2-storage) require-password
 	@mkdir -p $(OUT)/rootfs
 	@export ROOT_PASSWORD='$(ROOT_PASSWORD)'; \
 	ctx=$$(scripts/image-source.sh) || exit 1; \
@@ -124,7 +141,7 @@ rootfs: builder bf2-tool require-password
 	@ls -lh $(OUT)/rootfs
 
 # --- the image -------------------------------------------------------------
-bfb: builder bf2-tool require-password
+bfb: builder bf2-tool $(if $(filter 1,$(RDMA)),bf2-storage) require-password
 	@mkdir -p $(OUT)
 	@export ROOT_PASSWORD='$(ROOT_PASSWORD)'; \
 	ctx=$$(scripts/image-source.sh) || exit 1; \
@@ -222,6 +239,14 @@ kernel-image: builder
 	$(BUILDX) --target kernel-image -t $(KERNEL_IMAGE) --load $(CTX)
 	@docker image inspect $(KERNEL_IMAGE) --format '  {{.Id}}  {{.Size}} bytes'
 
+# The same stage as a plain directory, for KERNEL_FROM=<dir>: what a pull
+# request's CI hands from the kernel job to the image job, which cannot push.
+# Not out/kernel/ -- that is the kernel-artifact export (boot/ only, no modules),
+# and a KERNEL_FROM directory has to stand in for all of kernel-builder.
+kernel-tree: builder
+	@rm -rf $(OUT)/kernel-tree
+	$(BUILDX) --target kernel-image --output type=local,dest=$(OUT)/kernel-tree $(CTX)
+
 kernel-publish: builder
 	$(BUILDX) --target kernel-image -t $(KERNEL_IMAGE) \
 	    --label org.opencontainers.image.source=https://github.com/OpenBlueField/bf2-os-debian13 \
@@ -251,7 +276,14 @@ rootfs-publish: builder
 # version boundary stays explicit, the host needs no Rust toolchain, and a
 # bf2-tool release that regresses `pack` is caught by this repository's CI.
 bf2-tool:
-	@scripts/fetch-bf2-tool.sh
+	@scripts/fetch-bf2-tool.sh $(OUT)/bin
+
+# The storage emulation daemon RDMA=1 installs. Like the packer it lives in its
+# own repository and arrives as a static binary: a pinned, checksummed release,
+# or -- while developing it -- a local build named by BF2_STORAGE_BIN.
+bf2-storage: builder
+	@BF2_STORAGE_VERSION='$(BF2_STORAGE_VERSION)' BF2_STORAGE_BIN='$(BF2_STORAGE_BIN)' \
+	    scripts/fetch-bf2-storage.sh $(OUT)/bf2-storage
 
 # --- releasing -------------------------------------------------------------
 # The tag is the version -- nothing here records one -- so a release is a tag
@@ -267,8 +299,9 @@ test:
 	@fail=0; \
 	image/tests/check-bfb-order $(BFB) $(OUT)/bsp/default.bfb || fail=1; \
 	image/tests/check-boot-args image/rootfs || fail=1; \
+	image/tests/check-partitions image/installer/install-rootfs || fail=1; \
 	if [ -s $(OUT)/rootfs/rootfs.tar.xz ]; then \
-	    image/tests/check-overlay image/overlay $(OUT)/rootfs/rootfs.tar.xz $(MLX5) || fail=1; \
+	    image/tests/check-overlay image/overlay $(OUT)/rootfs/rootfs.tar.xz $(MLX5) $(RDMA) || fail=1; \
 	    image/tests/check-payload $(OUT)/rootfs/rootfs.tar.xz || fail=1; \
 	else \
 	    echo "  --  out/rootfs absent; 'make rootfs' enables check-overlay and check-payload"; \

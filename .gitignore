@@ -1,5 +1,7 @@
 # Build output.
 /out/
+# Separate output trees, e.g. `make ... OUT=$PWD/out-rdma` for an RDMA=1 build.
+/out-*/
 
 # Nothing below is ever part of this repository, and the CI lint job fails the
 # build if any of it appears. They are listed here so an accidental `git add -A`

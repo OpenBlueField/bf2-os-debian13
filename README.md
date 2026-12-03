@@ -32,6 +32,32 @@ bf2-tool flash out/bf2-debian13.bfb
 
 `make` on its own lists every target.
 
+### With NVMe storage emulation
+
+`RDMA=1` makes the DPU present an NVMe drive to the host it sits in, served by
+[bf2-storage](https://github.com/OpenBlueField/bf2-storage) from RAM, image
+files on `/data`, or block devices:
+
+```sh
+make bfb RDMA=1 BF2_STORAGE_VERSION=x.y.z ROOT_PASSWORD='...'       # a release
+make bfb RDMA=1 BF2_STORAGE_BIN=../bf2-storage/out/bf2-storage ROOT_PASSWORD='...'  # a local build
+```
+
+The image then loads `mlx5_ib` at boot, carries `/usr/local/sbin/bf2-storage`,
+and runs `bf2-storage.service` with `/etc/bf2-storage/config.yaml` -- one
+controller (`nvme0`, host PCI `03:00.3`) and no namespaces until you attach a
+volume:
+
+```sh
+bf2-storage volume create vm1 file path=/data/bf2-storage/vm1.img size=16G
+bf2-storage attach vm1                 # the host sees /dev/nvme0n1 appear
+rw; bf2-storage config save; ro        # keep it across reboots
+```
+
+The firmware side has to be switched on once with `mlxconfig`
+(`NVME_EMULATION_ENABLE=1`, then a host power cycle); bf2-storage's README has
+the details.
+
 ## You probably won't compile a kernel
 
 The kernel is the expensive part — about **17 minutes** cold. It also changes
@@ -114,11 +140,12 @@ image/kernel/           config fragments and the required-symbol gates
 image/overlay/          files that land in the image, at the path they land at
   common/                 always applied
   mlx5/                   applied when MLX5=1
+  rdma/                   applied when RDMA=1 (mlx5_ib autoload, bf2-storage)
 image/rootfs/           the scripts that build and configure the filesystem
 image/installer/        the initramfs that partitions the eMMC and installs
 image/tests/            hardware-free checks (below)
 deps/                   out-of-tree modules: a pinned commit plus patches
-scripts/                kernel tagging, packer fetch, lint, CI helpers
+scripts/                kernel tagging, packer and bf2-storage fetch, lint, CI helpers
 ```
 
 The split in `image/` is deliberate: **the overlay places files, the scripts
@@ -126,6 +153,21 @@ act**. `overlay/common/etc/default/grub` is just that file, readable at the path
 it will occupy. `configure-rootfs` keeps only what a file tree cannot express —
 enabling units, running `update-initramfs` and `grub-mkconfig`, scrubbing
 build-time identity, and every assertion.
+
+### eMMC layout
+
+The installer erases the eMMC and lays it out as:
+
+| Partition | Label | Size | Mounted |
+|---|---|---|---|
+| p1 | `BF2EFI` | 256 MiB | `/boot/efi`, read-only |
+| p2 | `BF2ROOT` | the rest | `/`, read-only (`rw` / `ro` to toggle) |
+| p3 | `BF2DATA` | 24 GiB | `/data`, read-write |
+
+`/data` is for what has to survive a reboot without making the root writable,
+such as disk images served by [bf2-storage](https://github.com/OpenBlueField/bf2-storage).
+**Every install erases it too.** On an eMMC too small for an 8 GiB root plus
+the data partition, the installer leaves `/data` out and says so.
 
 ## Tests that need no hardware
 
@@ -137,9 +179,10 @@ the ones this project has been bitten by.
 |---|---|
 | `check-bfb-order` | image order in a BFB is **semantic**. Get it wrong and the container unpacks cleanly, passes every CRC, and UEFI silently falls through to whatever is already on the eMMC. That cost nine flash cycles to diagnose once. |
 | `check-kernel-image` | a prebuilt kernel that is not the kernel this tree describes |
-| `check-overlay` | an overlay file that did not reach the image, or reached it with the wrong mode |
+| `check-overlay` | an overlay file that did not reach the image, or reached it with the wrong mode; with `RDMA=1`, a missing bf2-storage binary or a service left disabled, and without it, any of that leaking in |
 | `check-payload` | a root password that never arrived, or build-time SSH host keys shared by every card |
 | `check-boot-args` | console and earlycon arguments drifting, or pointing at an address that is not mapped on BlueField-2 |
+| `check-partitions` | partition arithmetic that only shows up on the DPU, after the eMMC is already erased. Runs the installer's own partitioning code against sparse files of the real eMMC size and of one too small for `/data`, and checks the table sfdisk writes. |
 | `qemu-smoke` (`make smoke`) | a kernel that does not boot, a corrupt initramfs, an installer that panics instead of failing safe. Boots the images taken out of the `.bfb`, so there is nothing that could disagree with what ships. |
 
 `check-bfb-order`'s oracle is deliberately *not* our own image table — checking
@@ -181,6 +224,11 @@ Most changes are a file drop plus a line:
 - A DPU image **without `mlx5`** takes the host's 25GbE ports down. The DPU side
   logs nothing; the symptom appears only in the host's `dmesg`. `MLX5=1` is the
   default everywhere for that reason.
+- **RDMA is opt-in.** `RDMA=1` (needs `MLX5=1`) adds `mlx5_ib` and user verbs
+  (`image/kernel/rdma.config`), which device emulation needs for DEVX, and
+  installs the bf2-storage daemon. It changes the kernel tag, so it is a
+  separate prebuilt kernel. rdma-core is not added to the image: bf2-storage
+  links it statically.
 
 ## Provenance
 
@@ -202,6 +250,12 @@ Three things come from outside Debian:
 - **One out-of-tree module** — `ipmb-host`, at a pinned commit with a patch to
   port it to Linux 6.x APIs. GPL-2.0+, fetched at build time, not vendored;
   `deps/ipmb-host/MANIFEST` records the URL, commit and licence.
+
+With `RDMA=1` the image also carries **bf2-storage** (MIT OR Apache-2.0), a
+static binary from its own repository, taken as a release or a named local
+build exactly like the bf2-tool packer and never built here. It statically
+links rdma-core's libibverbs and libmlx5 (GPL-2.0 OR BSD-2-Clause, used under
+the BSD terms) and libnl (LGPL-2.1).
 
 The boot chain's licences — BSD-2-Clause, BSD-2-Clause-Patent, BSD-3-Clause, MIT
 and GPL-2.0+, covering EDK2 and ARM Trusted Firmware-A — carry no EULA and no
