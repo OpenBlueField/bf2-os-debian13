@@ -1,0 +1,27 @@
+[Unit]
+Description=bf2-storage: NVMe storage emulation for the host
+Documentation=https://github.com/OpenBlueField/bf2-storage
+# mlx5_ib (modules-load.d) provides the RDMA device the daemon opens. The
+# topology service may switch the eSwitch mode on first boot, which recreates
+# that device -- so start after it, not merely after the module load.
+After=systemd-modules-load.service local-fs.target bf2-mlx5.service
+# No config, nothing to serve: the host then sees no NVMe controller answer.
+ConditionPathExists=/etc/bf2-storage/config.yaml
+# Keep retrying: the RDMA device can take a moment to appear, and a host that
+# boots from an emulated disk is better served late than never.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/bf2-storage daemon --config /etc/bf2-storage/config.yaml
+# Re-reads the config: same as `bf2-storage config reload`.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+# SIGTERM makes it flush every volume and tell a connected host to reset.
+TimeoutStopSec=30
+# Registered memory is pinned memory.
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

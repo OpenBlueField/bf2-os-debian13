@@ -11,12 +11,17 @@
 # if that normalisation regresses, a script arrives non-executable and the unit
 # that calls it fails at runtime rather than at build time.
 #
-#   check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5]
+# With rdma=1 it also checks what the rdma overlay cannot carry: the bf2-storage
+# binary and its enabled unit. With rdma=0, that none of it is there.
+#
+#   check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5] [rdma]
 set -eu
 
-overlay="${1:?usage: check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5]}"
-tarball="${2:?usage: check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5]}"
+usage="usage: check-overlay <overlay-dir> <rootfs.tar.xz> [mlx5] [rdma]"
+overlay="${1:?$usage}"
+tarball="${2:?$usage}"
 mlx5="${3:-1}"
+rdma="${4:-0}"
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 [ -d "$overlay" ] || die "$overlay is not a directory"
@@ -26,7 +31,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 
 sets="common"
-[ "$mlx5" = 1 ] && sets="common mlx5"
+[ "$mlx5" = 1 ] && sets="$sets mlx5"
+[ "$rdma" = 1 ] && sets="$sets rdma"
 
 # One pass over the archive: extracting 11k entries to compare 23 files would be
 # wasteful, so collect the paths first and extract only those.
@@ -61,4 +67,24 @@ done < "$work/wanted"
 
 [ "$fail" = 0 ] || die "the overlay did not land intact"
 echo "  ok  all $n files present, byte-identical, with the expected mode"
+
+# bf2-storage: the binary and the enabled unit come from configure-rootfs, not
+# from the overlay, so the loop above cannot see them.
+bin=usr/local/sbin/bf2-storage
+want=etc/systemd/system/multi-user.target.wants/bf2-storage.service
+listing=$(tar -tvf "$tarball" "./$bin" "./$want" 2>/dev/null || true)
+if [ "$rdma" = 1 ]; then
+    printf '%s\n' "$listing" | grep -q "^-rwxr-xr-x .* \./$bin\$" \
+        || die "rdma=1 but /$bin is missing or not mode 755"
+    printf '%s\n' "$listing" | grep -q " \./$want -> " \
+        || die "rdma=1 but bf2-storage.service is not enabled (no /$want link)"
+    echo "  ok  bf2-storage installed and its service enabled"
+else
+    [ -z "$listing" ] || die "rdma=0 but the image has bf2-storage:
+$listing"
+    if tar -tf "$tarball" ./etc/modules-load.d/bf2-rdma.conf >/dev/null 2>&1; then
+        die "rdma=0 but the rdma overlay was applied"
+    fi
+    echo "  ok  no storage emulation (rdma=0)"
+fi
 echo "overlay: OK"

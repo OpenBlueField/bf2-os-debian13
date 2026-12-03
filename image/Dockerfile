@@ -11,6 +11,7 @@
 ARG KERNEL_SOURCE_VERSION=6.12.107-1
 ARG KERNEL_BUILD_JOBS=0
 ARG MLX5=1
+ARG RDMA=0
 
 # Pinned by digest, not by tag. The prebuilt-kernel tag is a hash of everything
 # that can change the kernel binary, and a rebuilt debian:13 -- a new gcc --
@@ -68,7 +69,8 @@ RUN chmod 0755 /usr/local/sbin/build-kernel /usr/local/sbin/build-deps
 # tuning base.config practical.
 FROM kernel-base AS kernel-config-builder
 ARG MLX5
-ENV MLX5=${MLX5} CONFIG_ONLY=1
+ARG RDMA
+ENV MLX5=${MLX5} RDMA=${RDMA} CONFIG_ONLY=1
 RUN /usr/local/sbin/build-kernel
 
 FROM scratch AS kernel-config-artifact
@@ -95,7 +97,8 @@ COPY --from=kernel-config-builder /kernel-out/ /
 FROM kernel-base AS kernel-builder
 ARG KERNEL_BUILD_JOBS
 ARG MLX5
-ENV KERNEL_BUILD_JOBS=${KERNEL_BUILD_JOBS} MLX5=${MLX5}
+ARG RDMA
+ENV KERNEL_BUILD_JOBS=${KERNEL_BUILD_JOBS} MLX5=${MLX5} RDMA=${RDMA}
 COPY --from=deps / /deps/
 RUN --mount=type=cache,id=bf2os-linux-6.12-ccache,target=/root/.cache/ccache \
     --mount=type=cache,id=bf2os-linux-6.12-tree,target=/build,sharing=locked \
@@ -177,6 +180,15 @@ COPY rootfs/configure-rootfs /usr/local/sbin/configure-rootfs
 # the default image is unchanged.
 ARG MLX5
 ENV MLX5=${MLX5}
+
+# RDMA=1 also installs the storage emulation daemon: the rdma overlay (mlx5_ib
+# autoload, bf2-storage.service, a default config) and the bf2-storage binary.
+# The binary comes in as a named build context, like the bf2-tool packer --
+# fetched or copied by `make bf2-storage`, never built here. The context is
+# always passed (buildx insists) and is empty unless RDMA=1.
+ARG RDMA
+ENV RDMA=${RDMA}
+COPY --from=bf2storage / /src/bf2-storage/
 
 # Which terminal the serial consoles should claim to be. systemd's own fallback
 # is vt220, which has no colours; see the Consoles block in configure-rootfs.
@@ -273,11 +285,13 @@ ARG DOCA_REPO_VERSION=3.4.0
 ARG BSP_VERSION=4.15.0-13977
 ARG BOOTIMAGES_URL=
 ARG MLX5=1
+ARG RDMA=0
 ARG IMAGE_NAME=bf2-debian13
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BSP_VERSION=${BSP_VERSION} \
     MLX5=${MLX5} \
+    RDMA=${RDMA} \
     IMAGE_NAME=${IMAGE_NAME}
 
 RUN apt-get update && \

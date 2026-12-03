@@ -26,6 +26,7 @@ cd "$(dirname "$0")/.."
 SCHEMA=1
 
 : "${MLX5:=1}"
+: "${RDMA:=0}"
 
 # `-` not `:-` : an UNSET variable falls back to the Makefile default, but one
 # that is explicitly empty stays empty. That distinction is the whole point --
@@ -57,6 +58,7 @@ hash=$(
     {
         echo "schema=${SCHEMA}"
         echo "mlx5=${MLX5}"
+        echo "rdma=${RDMA}"
         echo "kernel_source_version=${KERNEL_SOURCE_VERSION}"
 
         # The base image is pinned by digest, so a rebuilt debian:13 -- a new

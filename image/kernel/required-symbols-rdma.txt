@@ -1,0 +1,10 @@
+# Validation gate for RDMA=1 builds. Checked by build-kernel in addition to
+# required-symbols.txt and required-symbols-mlx5.txt, with the same exact-match
+# rule.
+#
+# INFINIBAND_USER_ACCESS is the one that matters: without it mlx5_ib still
+# loads, but there is no /dev/infiniband/uverbs*, so no DEVX and no emulation.
+CONFIG_INFINIBAND=m
+CONFIG_INFINIBAND_USER_ACCESS=m
+CONFIG_INFINIBAND_ADDR_TRANS=y
+CONFIG_MLX5_INFINIBAND=m

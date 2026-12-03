@@ -56,10 +56,15 @@ if [ "${MLX5:-1}" = 1 ]; then
     cp -a /src/overlay/mlx5/. "${ROOTFS}/"
 fi
 
+if [ "${RDMA:-0}" = 1 ]; then
+    echo "==> Applying overlay: rdma"
+    cp -a /src/overlay/rdma/. "${ROOTFS}/"
+fi
+
 # Normalise modes. git records only the executable bit, and `cp -a` preserves
 # whatever the checkout produced, which depends on the contributor's umask. Pin
 # it here so the image cannot vary by who built it.
-for d in common $([ "${MLX5:-1}" = 1 ] && echo mlx5); do
+for d in common $([ "${MLX5:-1}" = 1 ] && echo mlx5) $([ "${RDMA:-0}" = 1 ] && echo rdma); do
     ( cd "/src/overlay/$d" && find . -type f -print ) | while read -r rel; do
         if [ -x "/src/overlay/$d/$rel" ]; then
             chmod 0755 "${ROOTFS}/${rel#./}"
@@ -81,6 +86,29 @@ else
     if find "${ROOTFS}/usr/lib/modules" -name 'mlx5_core.ko*' -print -quit | grep -q .; then
         die "mlx5_core.ko is present but MLX5 is not set; the topology service would be missing"
     fi
+fi
+
+# Storage emulation, only with the verbs stack. bf2-storage is a static binary
+# from its own repository (Makefile: bf2-storage), so nothing here builds it;
+# it is installed, and the shipped config is checked by the binary itself --
+# it runs here under the same emulation as everything else in this stage.
+if [ "${RDMA:-0}" = 1 ]; then
+    echo "==> RDMA=1: installing the bf2-storage NVMe emulation daemon"
+    [ -n "$(find "${ROOTFS}/usr/lib/modules" -name 'mlx5_ib.ko*' -print -quit)" ] || \
+        die "RDMA=1 but mlx5_ib.ko is not in the module tree"
+    [ -s /src/bf2-storage/bf2-storage ] || \
+        die "RDMA=1 but no bf2-storage binary was passed in (make bf2-storage)"
+    install -m 0755 /src/bf2-storage/bf2-storage "${ROOTFS}/usr/local/sbin/bf2-storage"
+    version=$(chroot "$ROOTFS" /usr/local/sbin/bf2-storage --version) || \
+        die "bf2-storage does not run in the rootfs (not a static aarch64 binary?)"
+    echo "    ${version} ($(cat /src/bf2-storage/bf2-storage.source 2>/dev/null || echo 'source unknown'))"
+    chroot "$ROOTFS" /usr/local/sbin/bf2-storage config check /etc/bf2-storage/config.yaml >/dev/null || \
+        die "the shipped /etc/bf2-storage/config.yaml does not pass bf2-storage config check"
+    chroot "$ROOTFS" systemctl enable bf2-storage.service >/dev/null
+elif [ -e /src/bf2-storage/bf2-storage ]; then
+    # The Makefile empties the context unless RDMA=1. A binary here anyway
+    # means that broke, and it would be one config file away from running.
+    die "a bf2-storage binary was passed in but RDMA is not 1"
 fi
 
 chroot "$ROOTFS" systemctl enable systemd-networkd.service >/dev/null

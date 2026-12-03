@@ -11,7 +11,9 @@ KERNEL_OUT=/kernel-out
 CONFIG_DIR=/config
 REQUIRED="${CONFIG_DIR}/required-symbols.txt"
 REQUIRED_MLX5="${CONFIG_DIR}/required-symbols-mlx5.txt"
+REQUIRED_RDMA="${CONFIG_DIR}/required-symbols-rdma.txt"
 MLX5="${MLX5:-1}"
+RDMA="${RDMA:-0}"
 
 # shellcheck disable=SC2154  # rc is assigned by this very trap body
 trap 'rc=$?; echo "ERROR: build-kernel line ${LINENO}: ${BASH_COMMAND} (exit ${rc})" >&2; exit "$rc"' ERR
@@ -28,6 +30,12 @@ ASSERTIONS=("$REQUIRED")
 if [ "$MLX5" = 1 ]; then
     [ -s "$REQUIRED_MLX5" ] || die "missing ${REQUIRED_MLX5}"
     ASSERTIONS+=("$REQUIRED_MLX5")
+fi
+# RDMA=1 is mlx5_ib on top of mlx5_core; without MLX5 it has nothing to bind to.
+if [ "$RDMA" = 1 ]; then
+    [ "$MLX5" = 1 ] || die "RDMA=1 requires MLX5=1 (mlx5_ib sits on mlx5_core)"
+    [ -s "$REQUIRED_RDMA" ] || die "missing ${REQUIRED_RDMA}"
+    ASSERTIONS+=("$REQUIRED_RDMA")
 fi
 required_symbols() { grep -hE '^CONFIG_' "${ASSERTIONS[@]}"; }
 
@@ -53,6 +61,10 @@ else
     echo "    the HOST's ConnectX ports will not finish firmware init either," >&2
     echo "    and the DPU logs nothing about it -- the symptom is only in" >&2
     echo "    the host's dmesg." >&2
+fi
+if [ "$RDMA" = 1 ]; then
+    echo "==> RDMA=1: merging the RDMA/verbs fragment (mlx5_ib, uverbs)"
+    FRAGMENTS+=("${CONFIG_DIR}/rdma.config")
 fi
 
 echo "==> Merging curated fragments: ${FRAGMENTS[*]}"
@@ -113,9 +125,9 @@ if [ "$MLX5" != 1 ]; then
     fi
 fi
 
-# RDMA is out of scope in every variant; mlx5 must not drag the IB stack in.
-if grep -qE '^CONFIG_INFINIBAND=(y|m)$' "${BUILD_DIR}/.config"; then
-    die "CONFIG_INFINIBAND was enabled; RDMA is deliberately out of scope"
+# RDMA is opt-in (RDMA=1); otherwise mlx5 must not drag the IB stack in.
+if [ "$RDMA" != 1 ] && grep -qE '^CONFIG_INFINIBAND=(y|m)$' "${BUILD_DIR}/.config"; then
+    die "CONFIG_INFINIBAND was enabled without RDMA=1; RDMA is opt-in"
 fi
 
 # efi-pstore would put kernel crash dumps in the same UEFI variable store that
@@ -217,6 +229,12 @@ test -s "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}"
 test -s "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/modules.builtin"
 test -s "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/kernel/drivers/net/ethernet/mellanox/mlxbf_gige/mlxbf_gige.ko" \
     || die "mlxbf_gige.ko was not built"
+if [ "$RDMA" = 1 ]; then
+    for ko in drivers/infiniband/hw/mlx5/mlx5_ib.ko drivers/infiniband/core/ib_uverbs.ko; do
+        test -s "${KERNEL_OUT}/lib/modules/${KERNEL_RELEASE}/kernel/${ko}" \
+            || die "RDMA=1 but ${ko##*/} was not built"
+    done
+fi
 
 # ---------------------------------------------------------------------------
 # Build report -- so the cost of this configuration is measured, not assumed
@@ -229,6 +247,7 @@ IMAGE_BYTES=$(stat -c %s "${KERNEL_OUT}/boot/vmlinuz-${KERNEL_RELEASE}")
     echo "Kernel release:        ${KERNEL_RELEASE}"
     echo "Debian source package: ${KERNEL_SOURCE_VERSION:-unknown}"
     echo "MLX5 fragment:         ${MLX5}"
+    echo "RDMA fragment:         ${RDMA}"
     echo "Build jobs:            ${JOBS}"
     echo "Compile wall clock:    ${BUILD_SECONDS}s"
     echo "Image size:            ${IMAGE_BYTES} bytes"

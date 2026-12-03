@@ -72,7 +72,8 @@ cat > "${WORK}/info.json" <<EOF
   "Debian": "trixie",
   "Kernel": "${KVER}",
   "BSP": "${BSP_VERSION:-unknown}",
-  "MLX5": "${MLX5:-1}"
+  "MLX5": "${MLX5:-1}",
+  "RDMA": "${RDMA:-0}"
 }
 EOF
 
