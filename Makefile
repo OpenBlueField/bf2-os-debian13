@@ -58,7 +58,7 @@ BUILDX  = $(DOCKER) buildx build --builder $(BUILDER) --platform linux/arm64 \
             --progress plain
 
 .PHONY: help builder kernel config rootfs bfb bf2-tool bf2-storage verify report \
-        bootstrap check smoke release kernel-tag kernel-image kernel-publish \
+        bootstrap check smoke release kernel-tag kernel-image kernel-tree kernel-publish \
         rootfs-tag rootfs-publish test clean clean-cache distclean require-password
 
 help:
@@ -238,6 +238,14 @@ kernel-tag:
 kernel-image: builder
 	$(BUILDX) --target kernel-image -t $(KERNEL_IMAGE) --load $(CTX)
 	@docker image inspect $(KERNEL_IMAGE) --format '  {{.Id}}  {{.Size}} bytes'
+
+# The same stage as a plain directory, for KERNEL_FROM=<dir>: what a pull
+# request's CI hands from the kernel job to the image job, which cannot push.
+# Not out/kernel/ -- that is the kernel-artifact export (boot/ only, no modules),
+# and a KERNEL_FROM directory has to stand in for all of kernel-builder.
+kernel-tree: builder
+	@rm -rf $(OUT)/kernel-tree
+	$(BUILDX) --target kernel-image --output type=local,dest=$(OUT)/kernel-tree $(CTX)
 
 kernel-publish: builder
 	$(BUILDX) --target kernel-image -t $(KERNEL_IMAGE) \
