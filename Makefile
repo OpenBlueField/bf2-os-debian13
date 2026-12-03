@@ -267,6 +267,7 @@ test:
 	@fail=0; \
 	image/tests/check-bfb-order $(BFB) $(OUT)/bsp/default.bfb || fail=1; \
 	image/tests/check-boot-args image/rootfs || fail=1; \
+	image/tests/check-partitions image/installer/install-rootfs || fail=1; \
 	if [ -s $(OUT)/rootfs/rootfs.tar.xz ]; then \
 	    image/tests/check-overlay image/overlay $(OUT)/rootfs/rootfs.tar.xz $(MLX5) || fail=1; \
 	    image/tests/check-payload $(OUT)/rootfs/rootfs.tar.xz || fail=1; \

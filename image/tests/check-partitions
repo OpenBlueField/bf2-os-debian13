@@ -1,0 +1,114 @@
+#!/bin/sh
+# Run the installer's partitioning step against sparse image files and check
+# the layout it produces.
+#
+# The partition arithmetic only ever runs on a DPU, from an initramfs, after the
+# eMMC has been erased -- the worst possible place to find an off-by-one. Here
+# the installer's own partition section runs against a file of the real eMMC's
+# size, with the same sfdisk, and the table it writes is inspected.
+#
+#   check-partitions <install-rootfs>
+#
+# Needs sfdisk (util-linux) and truncate. No root, no block device.
+set -eu
+
+installer="${1:?usage: check-partitions <install-rootfs>}"
+
+fail=0
+note() { echo "  FAIL: $*" >&2; fail=1; }
+ok()   { echo "  ok  $*"; }
+
+command -v sfdisk >/dev/null 2>&1 || { echo "FAIL: sfdisk not found (util-linux)" >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# The section from its header up to the `sync` after sfdisk. What follows waits
+# for /dev nodes, which a file does not get.
+sed -n '/^# --- partition/,/^sync$/p' "$installer" | sed '$d' > "$work/section.sh"
+grep -q 'SFDISK' "$work/section.sh" || { echo "FAIL: partition section not found in $installer" >&2; exit 1; }
+
+DATA_MIB=$(sed -n 's/^DATA_MIB=//p' "$installer")
+MIN_ROOT_MIB=$(sed -n 's/^MIN_ROOT_MIB=//p' "$installer")
+[ -n "$DATA_MIB" ] && [ -n "$MIN_ROOT_MIB" ] || { echo "FAIL: DATA_MIB / MIN_ROOT_MIB not found" >&2; exit 1; }
+
+# Partition the file at $1 (size in 512-byte sectors) with the installer's code,
+# in a subshell so its variables and a `fail` stay contained. Prints
+# WITH_DATA=<0|1> then `sfdisk --dump`.
+partition() {
+    (
+        DISK=$1
+        sectors=$2
+        # Read by the sourced installer section.
+        # shellcheck disable=SC2034
+        SFDISK=sfdisk
+        # shellcheck disable=SC2034
+        BLOCKDEV=fake_blockdev
+        fake_blockdev() { echo "$sectors"; }
+        status() { :; }
+        warn() { echo "WARN: $*" >&2; }
+        fail() { echo "INSTALLER FAILED: $*" >&2; exit 1; }
+        truncate -s $((sectors * 512)) "$DISK"
+        # shellcheck disable=SC1091
+        . "$work/section.sh" >/dev/null
+        echo "WITH_DATA=$WITH_DATA"
+        sfdisk --dump "$DISK"
+    )
+}
+
+# field <dump> <partition number> <start|size>
+field() {
+    printf '%s\n' "$1" | sed -n "s/^[^ ]*$2 : .*$3= *\([0-9]*\).*/\1/p"
+}
+
+# --- the BlueField-2 eMMC: 38.9 GiB, as reported by `blockdev --getsz` -----
+emmc=81494016
+echo "==> layout on the BF2 eMMC ($emmc sectors)"
+if out=$(partition "$work/emmc.img" "$emmc" 2>"$work/err"); then
+    nparts=$(printf '%s\n' "$out" | grep -c ' : start=')
+    [ "$nparts" = 3 ] && ok "three partitions" || note "expected 3 partitions, got $nparts"
+
+    [ "$(field "$out" 1 start)" = 2048 ] && [ "$(field "$out" 1 size)" = 524288 ] \
+        && ok "p1 EFI: 2048 + 256 MiB" || note "p1 is not at 2048 / 256 MiB"
+
+    p2s=$(field "$out" 2 start); p2n=$(field "$out" 2 size)
+    p3s=$(field "$out" 3 start); p3n=$(field "$out" 3 size)
+    last=$(printf '%s\n' "$out" | sed -n 's/^last-lba: *//p')
+
+    [ "$p2s" = 526336 ] && ok "p2 root starts right after the ESP" || note "p2 starts at $p2s, not 526336"
+    [ $((p2s + p2n)) = "$p3s" ] && ok "p2 runs up to p3" || note "gap or overlap between p2 and p3"
+    [ $((p2n / 2048)) -ge "$MIN_ROOT_MIB" ] && ok "root is $((p2n / 2048)) MiB" \
+        || note "root is only $((p2n / 2048)) MiB"
+    [ "$p3n" = $((DATA_MIB * 2048)) ] && ok "p3 data is exactly ${DATA_MIB} MiB" \
+        || note "p3 is $p3n sectors, not $((DATA_MIB * 2048))"
+    [ $((p3s % 2048)) = 0 ] && ok "p3 is 1 MiB aligned" || note "p3 start $p3s is not 1 MiB aligned"
+    [ $((p3s + p3n - 1)) -le "$last" ] && ok "p3 ends inside the disk" || note "p3 runs past last-lba $last"
+    printf '%s\n' "$out" | grep -q 'name="BF2 data"' && ok "p3 is named \"BF2 data\"" || note "p3 name missing"
+else
+    note "partitioning failed: $(cat "$work/err")"
+fi
+
+# --- an eMMC too small for both: install without /data, do not fail -------
+small=$(( (MIN_ROOT_MIB + DATA_MIB) * 2048 ))
+echo "==> layout on a disk too small for /data ($small sectors)"
+if out=$(partition "$work/small.img" "$small" 2>"$work/err"); then
+    nparts=$(printf '%s\n' "$out" | grep -c ' : start=')
+    [ "$nparts" = 2 ] && ok "two partitions, no data partition" || note "expected 2 partitions, got $nparts"
+    printf '%s\n' "$out" | grep -q '^WITH_DATA=0$' && ok "WITH_DATA=0" || note "WITH_DATA is not 0"
+    grep -q 'too small' "$work/err" && ok "the installer warns about it" || note "no warning about the missing /data"
+else
+    note "partitioning failed: $(cat "$work/err")"
+fi
+
+# --- fstab: /data mounted, and a missing one must not stop the boot --------
+echo "==> /data in the installed fstab"
+line=$(grep '^LABEL=BF2DATA ' "$installer" || true)
+case "$line" in
+    *" /data "*nofail*) ok "BF2DATA mounts at /data with nofail" ;;
+    "") note "no LABEL=BF2DATA line in the fstab the installer writes" ;;
+    *) note "BF2DATA line lacks /data or nofail: $line" ;;
+esac
+grep -q 'mkdir -p "$TARGET/data"' "$installer" && ok "the /data mountpoint is created" \
+    || note "the installer does not create /data in the target"
+
+[ "$fail" = 0 ] || exit 1

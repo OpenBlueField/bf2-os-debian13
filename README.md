@@ -127,6 +127,21 @@ it will occupy. `configure-rootfs` keeps only what a file tree cannot express â€
 enabling units, running `update-initramfs` and `grub-mkconfig`, scrubbing
 build-time identity, and every assertion.
 
+### eMMC layout
+
+The installer erases the eMMC and lays it out as:
+
+| Partition | Label | Size | Mounted |
+|---|---|---|---|
+| p1 | `BF2EFI` | 256 MiB | `/boot/efi`, read-only |
+| p2 | `BF2ROOT` | the rest | `/`, read-only (`rw` / `ro` to toggle) |
+| p3 | `BF2DATA` | 24 GiB | `/data`, read-write |
+
+`/data` is for what has to survive a reboot without making the root writable,
+such as disk images served by [bf2-storage](https://github.com/OpenBlueField/bf2-storage).
+**Every install erases it too.** On an eMMC too small for an 8 GiB root plus
+the data partition, the installer leaves `/data` out and says so.
+
 ## Tests that need no hardware
 
 Some ways of getting this wrong are invisible: the image builds, passes every
@@ -138,6 +153,7 @@ the ones this project has been bitten by.
 | `check-bfb-order` | image order in a BFB is **semantic**. Get it wrong and the container unpacks cleanly, passes every CRC, and UEFI silently falls through to whatever is already on the eMMC. That cost nine flash cycles to diagnose once. |
 | `check-kernel-image` | a prebuilt kernel that is not the kernel this tree describes |
 | `check-overlay` | an overlay file that did not reach the image, or reached it with the wrong mode |
+| `check-partitions` | partition arithmetic that only shows up on the DPU, after the eMMC is already erased. Runs the installer's own partitioning code against sparse files of the real eMMC size and of one too small for `/data`, and checks the table sfdisk writes. |
 | `check-payload` | a root password that never arrived, or build-time SSH host keys shared by every card |
 | `check-boot-args` | console and earlycon arguments drifting, or pointing at an address that is not mapped on BlueField-2 |
 | `qemu-smoke` (`make smoke`) | a kernel that does not boot, a corrupt initramfs, an installer that panics instead of failing safe. Boots the images taken out of the `.bfb`, so there is nothing that could disagree with what ships. |
